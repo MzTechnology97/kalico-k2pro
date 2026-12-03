@@ -57,6 +57,11 @@ class SerialReader:
             self.ffi_lib.serialqueue_pull(self.serialqueue, response)
             count = response.len
             if count < 0:
+                # The link is gone (EOF, read error or disconnect()); no ack
+                # will ever arrive, so fail the waiters instead of hanging
+                self.can_wait_acks = False
+                for pn in self.pending_notifications.copy().values():
+                    self.reactor.async_complete(pn, None)
                 break
             if response.notify_id:
                 params = {
@@ -416,12 +421,15 @@ class SerialReader:
         self._check_noncritical_disconnected()
         if self.serialqueue is None:
             return
-        if not self.can_wait_acks:
-            self._error("No communication with MCU")
         self.last_notify_id += 1
         nid = self.last_notify_id
         completion = self.reactor.completion()
         self.pending_notifications[nid] = completion
+        # Checked after registering so a dying background thread either
+        # sees this waiter or this check sees its flag
+        if not self.can_wait_acks:
+            self.pending_notifications.pop(nid, None)
+            self._error("No communication with MCU")
         self.ffi_lib.serialqueue_send(
             self.serialqueue, cmd_queue, cmd, len(cmd), minclock, reqclock, nid
         )
