@@ -221,6 +221,12 @@ class GCodeContextLegacy(GCodeContext):
         )
 
 
+class GCodeContextUnlocked(GCodeContextLegacy):
+    # K2: legacy calls from timers run without taking the mutex (old core).
+    def owns_mutex(self) -> bool:
+        return True
+
+
 class GCodeCommand:
     error = CommandError
     wait_interrupted = WaitInterruption
@@ -629,17 +635,19 @@ class GCodeDispatch:
         """Use the command context, or the legacy escape hatch when omitted."""
         if gcmd is not None:
             return gcmd.run_script(script)
+        context = GCodeContextLegacy(self.mutex)
         if not self.mutex.test():
             # K2 modules (box, fan_feedback, led_idle_manager...) still call
-            # this from timers as the old core allowed: log, don't fail.
+            # this from timers: run without the mutex as the old core did.
             logging.warning(
                 "run_script_from_command without the G-code mutex: %r",
                 script,
             )
+            context = GCodeContextUnlocked(self.mutex)
         self._process_commands(
             script.split("\n"),
             ack_callback=None,
-            context=GCodeContextLegacy(self.mutex),
+            context=context,
         )
 
     def run_script(self, script):
