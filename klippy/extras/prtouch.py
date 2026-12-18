@@ -1068,10 +1068,8 @@ class PRTouchEndstopWrapper:
                 % (tab_detected, deflection, depth, passes, shortened))
         except self.printer.command_error as error:
             if self._printer_probe is not None:
-                try:
-                    self._printer_probe.multi_probe_end()
-                finally:
-                    self._printer_probe.retry_session.end()
+                # Retry sessions are per run_probe call since Kalico 2209ac1e.
+                self._printer_probe.multi_probe_end()
             else:
                 self.multi_probe_end()
             homed = toolhead.get_status(
