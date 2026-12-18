@@ -634,10 +634,10 @@ class PRTouchEndstopWrapper:
                 self._disarm(verify_release=True)
                 self._last_probe_cleanup_ok = True
 
-    def multi_probe_begin(self, always_restore_toolhead=False):
+    def multi_probe_begin(self, context=None):
         pass
 
-    def multi_probe_end(self):
+    def multi_probe_end(self, context=None):
         if self._armed:
             self._disarm()
 
@@ -848,7 +848,8 @@ class PRTouchEndstopWrapper:
                 "prtouch: cartographer AxisTwistCompensationMacro not loaded")
         original_probe = macro.probe
 
-        def prtouch_contact():
+        def prtouch_contact(**_kwargs):
+            # Cartographer >= 1.11 passes gcmd=<its MacroParams>: we keep ours.
             trigger_z, _collected, _best = self._multi_sample_probe_z(gcmd)
             self._retract_home_sample(gcmd)
             return trigger_z - self.position_endstop
@@ -1069,7 +1070,8 @@ class PRTouchEndstopWrapper:
         except self.printer.command_error as error:
             if self._printer_probe is not None:
                 # Retry sessions are per run_probe call since Kalico 2209ac1e.
-                self._printer_probe.multi_probe_end()
+                self._printer_probe.multi_probe_end(
+                    probe.ProbingContext(gcmd=gcmd))
             else:
                 self.multi_probe_end()
             homed = toolhead.get_status(
