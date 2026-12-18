@@ -848,7 +848,8 @@ class PRTouchEndstopWrapper:
                 "prtouch: cartographer AxisTwistCompensationMacro not loaded")
         original_probe = macro.probe
 
-        def prtouch_contact():
+        def prtouch_contact(**_kwargs):
+            # Cartographer >= 1.11 passes gcmd=<its MacroParams>: we keep ours.
             trigger_z, _collected, _best = self._multi_sample_probe_z(gcmd)
             self._retract_home_sample(gcmd)
             return trigger_z - self.position_endstop
