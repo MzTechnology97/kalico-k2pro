@@ -37,6 +37,11 @@
       "note": "accelerometer reconnect guard; lis2dw.py adapted to our older SPI driver",
       "date": "2026-11-21",
       "pr": 111
+    },
+    "991e1823e983a31d26b9264d2b6305fd64e3a09a": {
+      "decision": "skipped",
+      "note": "for now: mesh-based twist changes the START_PRINT axis-twist flow (PRTOUCH_AXIS_TWIST_COMPENSATION via the Cartographer line calibration); reverted in the sync B merge, to port with Cartographer >= 1.11 native mesh",
+      "date": "2026-12-18"
     }
   }
 }
