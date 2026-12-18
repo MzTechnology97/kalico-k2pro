@@ -58,6 +58,7 @@ extend-exclude = [
   "klippy/extras/motor_control.py",
   "klippy/extras/power_loss_recovery.py",
   "klippy/extras/prtouch.py",
+  "klippy/extras/prtouch_native.py",
   "klippy/extras/ptc_power_limiter.py",
   "klippy/extras/serial_485.py",
   "klippy/extras/temperature_fan_manual_floor.py",

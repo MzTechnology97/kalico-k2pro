@@ -2307,6 +2307,11 @@ Support for LIS2DW accelerometers.
 #   above parameters. The default "i2c_speed" is 400000.
 #axes_map: x, y, z
 #   See the "adxl345" section for information on this parameter.
+#firmware: creality
+#   K2 printers only. "creality" reads the sensor through the stock
+#   Creality nozzle MCU firmware; "kalico" through Kalico's own
+#   firmware for the K2 nozzle MCU (sensor_bulk protocol, like other
+#   Kalico accelerometers). The default is "creality".
 ```
 
 ### [lis3dh]

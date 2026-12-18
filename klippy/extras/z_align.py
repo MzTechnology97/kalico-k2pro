@@ -32,6 +32,7 @@ import math
 import os
 
 from .. import mcu
+from . import k2_native
 from .motor_control import MOTOR_COMMAND_TIMEOUT
 
 
@@ -52,6 +53,36 @@ MAX_TILT_BIAS = 1.0
 # Largest distance argument sent to the MCU routine. The stock K2-series
 # host code never exceeds it, and larger values misbehaved on a K2 Pro.
 MAX_MCU_DISTANCE_STEPS = 0xFFFF
+
+# Kalico's own main MCU firmware (src/k2_z_align.c, from Jacob10383's
+# native-mcu-beta) drops onto the switches, then backs off and re-approaches
+# them MCU_PASSES times. Speeds and distances are real bed mm there.
+# mm a switch that is pressed at the start may lift to release
+LIFT_MAX_DIST = 8.0
+FAST_MAX_MARGIN = 20.0  # mm fast drop allowed beyond the Z range
+FILTER_COUNT = 10  # Consecutive switch samples, one per halfstep
+MCU_PASSES = 2  # Re-approaches per alignment
+SETTLE_TIME = 0.150  # s at rest after each stop, before the next move
+MCU_Z_ALIGN_ERROR_REASONS = {
+    1: 'invalid MCU z-align configuration',
+    2: 'a bottom switch did not release after lifting',
+    3: 'a bottom switch did not trigger within the Z range',
+    4: 'one Z side dropped more than safe_dist after the other side stopped',
+    5: 'a bottom switch did not trigger again on a re-approach',
+    6: 'MCU z-align was force-stopped',
+}
+MCU_Z_ALIGN_PHASES = {1: 'clear', 2: 'fast', 3: 'retract', 4: 'slow'}
+STOCK_QUERY_FORMAT = (
+    "query_z_align oid=%c enable=%c quickSpeed=%u slowSpeed=%u"
+    " risingDist=%u filterCnt=%c safeDist=%u")
+STOCK_STATUS_FORMAT = "z_align_status oid=%c flag=%i deltaError1=%i"
+NATIVE_QUERY_FORMAT = (
+    "query_z_align oid=%c quick_ticks=%u slow_ticks=%u retract=%u"
+    " safe=%u fast_max=%u lift_max=%u filter=%c settle_ticks=%u")
+NATIVE_STATUS_FORMAT = (
+    "z_align_status oid=%c flag=%c error=%c phase=%c start=%c end=%c"
+    " lift=%u fast0=%u fast1=%u released0=%u released1=%u"
+    " slow0_0=%u slow0_1=%u slow1_0=%u slow1_1=%u")
 
 
 class ZAlignNullEndstop:
@@ -74,6 +105,10 @@ class ZAlignNullEndstop:
 
 
 class ZAlign:
+    # Stock Creality firmware until _build_config sees Kalico's
+    _native = False
+    _toggles_per_step = 2
+
     def __init__(self, config):
         self.config = config
         self.printer = config.get_printer()
@@ -106,6 +141,18 @@ class ZAlign:
             / (stepper_z_config.getint(
                 'full_steps_per_rotation', 200, minval=1)
                * stepper_z_config.getint('microsteps', minval=1)))
+        # Only with Kalico's own MCU firmware, where quick_speed and
+        # slow_speed are real bed mm/s too
+        self.retract_dist = config.getfloat('retract_dist', 2.0, above=0.0)
+        self.repeat_tolerance = config.getfloat(
+            'repeat_tolerance', 0.01, above=0.0)
+        self.repeat_max = config.getfloat(
+            'repeat_max', 0.5, minval=self.repeat_tolerance)
+        self.fast_max_dist = (
+            stepper_z_config.getfloat('position_max', 360.0, note_valid=False)
+            - stepper_z_config.getfloat('position_min', 0.0, note_valid=False)
+            + FAST_MAX_MARGIN)
+        self._last_repeat_mm = [0.0] * len(self.endstop_pin_z)
         self._toolhead = None
         self._z_align_query_cmd = None
         self._z_align_force_stop_cmd = None
@@ -144,6 +191,9 @@ class ZAlign:
             'gcode:request_restart', self._handle_request_restart)
 
     def _build_config(self):
+        self._native = k2_native.is_native(self._main_mcu)
+        _klog('main MCU runs %s firmware',
+              'Kalico' if self._native else 'stock Creality')
         config_z_align = "config_z_align oid=%d" % (self._oidz,)
         self._main_mcu.add_config_cmd(config_z_align)
         for stepper_index, endstop_pin in enumerate(self.endstop_pin_z):
@@ -151,6 +201,11 @@ class ZAlign:
             section = self.config.getsection(section_name)
             step_pin = section.get('step_pin')
             dir_pin = section.get('dir_pin')
+            zd_up = self.zd_up
+            if self._native:
+                # Kalico's routine: away from the switches is toward Z min,
+                # the DIR level equal to the pin's inversion
+                zd_up = 1 if dir_pin.startswith('!') else 0
             if dir_pin.startswith('!'):
                 dir_pin = dir_pin[1:]
             config_z_align_add = (
@@ -161,7 +216,7 @@ class ZAlign:
                     stepper_index,
                     step_pin,
                     dir_pin,
-                    self.zd_up,
+                    zd_up,
                     endstop_pin,
                     self.zes_untrig,
                 ))
@@ -169,7 +224,7 @@ class ZAlign:
             _klog(
                 "config_z_align_add oid=%d z_indx=%d zs_pin=%s "
                 "zd_pin=%s zd_up=%d zes_pin=%s zes_untrig=%d",
-                self._oidz, stepper_index, step_pin, dir_pin, self.zd_up,
+                self._oidz, stepper_index, step_pin, dir_pin, zd_up,
                 endstop_pin, self.zes_untrig)
 
     def get_switch_states(self, state):
@@ -181,11 +236,12 @@ class ZAlign:
     def _handle_connect(self):
         self._toolhead = self.printer.lookup_object('toolhead')
         self._install_status_cache_hook()
-        self._z_align_query_cmd = self._main_mcu.lookup_query_command(
-            "query_z_align oid=%c enable=%c quickSpeed=%u slowSpeed=%u"
-            " risingDist=%u filterCnt=%c safeDist=%u",
-            "z_align_status oid=%c flag=%i deltaError1=%i",
-            oid=self._oidz)
+        if self._native:
+            self._z_align_query_cmd = self._main_mcu.lookup_query_command(
+                NATIVE_QUERY_FORMAT, NATIVE_STATUS_FORMAT, oid=self._oidz)
+        else:
+            self._z_align_query_cmd = self._main_mcu.lookup_query_command(
+                STOCK_QUERY_FORMAT, STOCK_STATUS_FORMAT, oid=self._oidz)
         self._z_align_force_stop_cmd = self._main_mcu.lookup_command(
             "z_align_force_stop oid=%c", cq=None)
         steppers = {
@@ -197,7 +253,38 @@ class ZAlign:
             raise self.printer.config_error(
                 'z_align requires the stepper_z object')
         self._step_distance = stepper_z.get_step_dist()
+        if self._native:
+            self._setup_native()
         self._reset_runtime()
+
+    def _setup_native(self):
+        z_steppers = self._z_steppers()
+        if len(z_steppers) != len(self.endstop_pin_z):
+            raise self.printer.config_error(
+                'z_align endstop_pin_z count (%d) must match Z stepper '
+                'count (%d)' % (len(self.endstop_pin_z), len(z_steppers)))
+        # The MCU routine toggles each step pin itself: a driver that steps
+        # on both edges moves one step per toggle, otherwise two toggles
+        modes = {stepper.get_name(): bool(stepper.get_pulse_duration()[1])
+                 for stepper in z_steppers}
+        if len(set(modes.values())) > 1:
+            raise self.printer.config_error(
+                'z_align needs every Z stepper in the same step mode: %s'
+                % (modes,))
+        self._toggles_per_step = 1 if all(modes.values()) else 2
+        # The most an alignment lifts the bed above the switches
+        self.mcu_rising_dist = max(LIFT_MAX_DIST, self.retract_dist)
+        slow_dist = LIFT_MAX_DIST + self.retract_dist * (1 + 3 * MCU_PASSES)
+        settles = 2 + 2 * MCU_PASSES
+        self.timeout = 1.5 * (
+            self.fast_max_dist / self.fast_drop_speed
+            + slow_dist / self.settle_drop_speed
+            + settles * SETTLE_TIME) + 5.0
+        _klog('Kalico z-align: Z steps on %s, fast %.1f mm/s, slow %.1f mm/s,'
+              ' retract %.2f mm, timeout %.0f s',
+              'both edges' if self._toggles_per_step == 1 else 'one edge',
+              self.fast_drop_speed, self.settle_drop_speed,
+              self.retract_dist, self.timeout)
 
     def _handle_ready(self):
         try:
@@ -393,9 +480,21 @@ class ZAlign:
 
     def _calc_speed_ticks(self, speed):
         mcu_freq = self._main_mcu._serial.msgparser.get_constant_float('CLOCK_FREQ')
+        if self._native:
+            # Ticks between step-pin toggles, in real bed mm
+            return max(1, int((self._step_distance / speed) * mcu_freq
+                              / self._toggles_per_step))
         return max(1, int((self._mcu_step_distance / speed) * mcu_freq / 2.0))
 
+    def _calc_time_ticks(self, seconds):
+        mcu_freq = self._main_mcu._serial.msgparser.get_constant_float('CLOCK_FREQ')
+        return max(1, int(seconds * mcu_freq))
+
     def _calc_distance_steps(self, distance):
+        if self._native:
+            # Step-pin toggles for a real distance
+            return max(1, int(distance / self._step_distance)
+                       * self._toggles_per_step)
         steps = max(1, int(distance / self._mcu_step_distance) * 2)
         if steps > MAX_MCU_DISTANCE_STEPS:
             _klog('clamping %.1fmm (%d MCU steps) to %d MCU steps',
@@ -444,9 +543,14 @@ class ZAlign:
 
     def _consume_startup_rise_prime(self):
         homing = self.printer.lookup_object('homing')
-        return bool(homing.consume_z_align_rise_startup_prime())
+        # Works around the stock firmware's first Z move after a restart;
+        # Kalico's firmware tracks the DIR level itself
+        return (bool(homing.consume_z_align_rise_startup_prime())
+                and not self._native)
 
     def _start_mcu_z_align_attempt(self):
+        if self._native:
+            return self._start_native_attempt()
         quick_ticks = self._calc_speed_ticks(self.fast_drop_speed)
         slow_ticks = self._calc_speed_ticks(self.settle_drop_speed)
         rising_steps = self._calc_distance_steps(self.mcu_rising_dist)
@@ -472,6 +576,8 @@ class ZAlign:
         flag = int(status.get('flag', 0) or 0)
         if flag == 0:
             return eventtime + POLL_INTERVAL
+        if self._native:
+            return self._finish_native_attempt(status)
         _klog('MCU z-align attempt %d/%d status=%s',
               self._settle_attempt, self.retries, status)
         if flag == 2:
@@ -519,6 +625,151 @@ class ZAlign:
                delta_mm, tolerance_mm, self._settle_attempt, self.retries))
         self._state = 'mcu_start'
         return self.reactor.NOW
+
+    # -- Kalico's own MCU firmware ------------------------------------------
+    # From Jacob10383/kalico native-mcu-beta (z_align.py, 2026-12-03).
+    # retries counts the attempts, like the stock path.
+
+    @staticmethod
+    def _switch_text(bits):
+        names = [name for i, name in enumerate(('Z', 'Z1')) if bits & (1 << i)]
+        return '+'.join(names) + ' pressed' if names else 'none pressed'
+
+    def _start_native_attempt(self):
+        if not self._settle_attempt:
+            self._settle_attempt = 1
+        self._z_align_status = {}
+        self._attempt_started = self.reactor.monotonic()
+        params = self._z_align_query_cmd.send([
+            self._oidz,
+            self._calc_speed_ticks(self.fast_drop_speed),
+            self._calc_speed_ticks(self.settle_drop_speed),
+            self._calc_distance_steps(self.retract_dist),
+            self._calc_distance_steps(self.safe_dist),
+            self._calc_distance_steps(self.fast_max_dist),
+            self._calc_distance_steps(LIFT_MAX_DIST),
+            FILTER_COUNT,
+            self._calc_time_ticks(SETTLE_TIME)])
+        if self._state != 'mcu_start':
+            # Aborted or shut down while the start query was in flight
+            self._force_stop_mcu_z_align()
+            return
+        start = int((params or {}).get('start', 0) or 0)
+        _klog('MCU z-align attempt %d/%d start: %s, %s',
+              self._settle_attempt, self.retries, self._switch_text(start),
+              'lifting to release first' if start else 'dropping first')
+        # A rejected start is answered with its final status
+        if params and int(params.get('flag', 0) or 0):
+            self._z_align_status = dict(params)
+        self._phase_deadline = self.reactor.monotonic() + self.timeout
+        self._state = 'mcu_wait'
+
+    def _alignment_result(self, status):
+        """Corrected tilt and each side's miss on the two re-approaches."""
+        step = self._step_distance or 0.0
+        expected = (self._calc_distance_steps(self.retract_dist)
+                    // self._toggles_per_step)
+        sides = len(self.endstop_pin_z)
+
+        def steps(key):
+            return int(status.get(key, 0) or 0)
+
+        tilt = (steps('fast0') - steps('fast1')) * step if sides > 1 else 0.0
+        misses = [
+            [abs(steps('slow%d_%d' % (p, side)) - expected) * step
+             for side in range(sides)]
+            for p in range(MCU_PASSES)]
+        return tilt, misses
+
+    def _native_trace(self, status):
+        step = self._step_distance or 0.0
+        toggle_mm = step / float(self._toggles_per_step)
+        sides = ('Z', 'Z1')[:len(self.endstop_pin_z)]
+
+        def steps(key):
+            return int(status.get(key, 0) or 0)
+
+        ok = steps('flag') == 1
+        phase = steps('phase')
+        if ok:
+            outcome = 'ok'
+        else:
+            outcome = 'failed: %s' % (MCU_Z_ALIGN_ERROR_REASONS.get(
+                steps('error'), 'error %d' % (steps('error'),)),)
+        elapsed = self.reactor.monotonic() - getattr(
+            self, '_attempt_started', self.reactor.monotonic())
+        parts = ['%s in %.1fs, phase %s' % (
+                     outcome, elapsed, MCU_Z_ALIGN_PHASES.get(phase, 'start')),
+                 'start %s, end %s' % (self._switch_text(steps('start')),
+                                       self._switch_text(steps('end')))]
+        if steps('start') and (ok or phase > 1):
+            parts.append('release lift %.4fmm' % (steps('lift') * toggle_mm,))
+        if ok or phase >= 2:
+            parts.append('fast drop ' + ' / '.join(
+                '%s %.4f' % (name, steps('fast%d' % i) * step)
+                for i, name in enumerate(sides)) + ' mm')
+        if ok or phase >= 4:
+            parts.append('retract release ' + ' / '.join(
+                '%s %.4f' % (name, steps('released%d' % i) * toggle_mm)
+                for i, name in enumerate(sides)) + ' mm')
+        if ok:
+            _tilt, misses = self._alignment_result(status)
+            parts.append('re-approach miss ' + ' / '.join(
+                '%s %.4f,%.4f' % (name, misses[0][i], misses[1][i])
+                for i, name in enumerate(sides)) + ' mm')
+        return '; '.join(parts)
+
+    def _finish_native_attempt(self, status):
+        _klog('MCU z-align attempt %d/%d: %s', self._settle_attempt,
+              self.retries, self._native_trace(status))
+        if int(status.get('flag', 0) or 0) != 1:
+            # Mechanical or safety failures; a retry would repeat them
+            reason = MCU_Z_ALIGN_ERROR_REASONS.get(
+                int(status.get('error', 0) or 0),
+                'MCU z-align reported an error')
+            self._force_stop_mcu_z_align()
+            self._fail('MCU z-align: %s' % (reason,),
+                       request_homing_abort=True)
+            return self.reactor.NEVER
+        tilt, misses = self._alignment_result(status)
+        repeat = misses[-1]
+        worst = max(repeat)
+        self._last_retry_delta_mm = tilt
+        self._last_retry_delta_steps = int(round(
+            tilt / self._step_distance)) if self._step_distance else 0
+        self._last_repeat_mm = list(repeat)
+        if worst > self.repeat_tolerance and self._settle_attempt < self.retries:
+            self._settle_attempt += 1
+            self._say(
+                'alignment repeatability %.4fmm is over %.4fmm;'
+                ' retrying (attempt %d/%d)'
+                % (worst, self.repeat_tolerance, self._settle_attempt,
+                   self.retries))
+            self._phase_deadline = None
+            self._state = 'mcu_start'
+            return self.reactor.NOW
+        if worst > self.repeat_max:
+            self._fail(
+                'MCU z-align repeatability %.4fmm is over repeat_max %.4fmm'
+                ' after %d attempts'
+                % (worst, self.repeat_max, self._settle_attempt),
+                request_homing_abort=True)
+            return self.reactor.NEVER
+        if len(repeat) > 1:
+            msg = ('tilt corrected %.2fmm, repeatability Z %.4f / Z1 %.4f mm'
+                   % (abs(tilt), repeat[0], repeat[1]))
+        else:
+            msg = 'repeatability Z %.4f mm' % (repeat[0],)
+        if worst > self.repeat_tolerance:
+            msg += ('; over %.4fmm after %d attempts, so a power-loss'
+                    ' resume may be less accurate'
+                    % (self.repeat_tolerance, self._settle_attempt))
+        self._say(msg)
+        self._phase_deadline = None
+        self._prepared_zmax = self.zmax
+        self._target_z = max(0.0, self._prepared_zmax - self.rise_distance)
+        self._state = 'prepared'
+        return self.reactor.NEVER
 
     def _get_z_home_endstops(self):
         kin = self._toolhead.get_kinematics()
@@ -834,6 +1085,8 @@ class ZAlign:
             'logical_z_applied': self._logical_z_applied,
             'last_retry_delta_steps': self._last_retry_delta_steps,
             'last_retry_delta_mm': self._last_retry_delta_mm,
+            'firmware': 'kalico' if self._native else 'creality',
+            'last_repeat_mm': list(self._last_repeat_mm),
             'error': self._error or '',
         }
 

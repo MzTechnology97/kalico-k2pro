@@ -702,6 +702,23 @@ For single-Z printers without a bottom switch, `z_reference: trusted_position` r
 
 Integrated homing through `[z_align]` is hardware-validated (three consecutive `G28` / `M84` cycles aligned at the first MCU attempt on 2026-10-03). It requires the stock 16 Z microsteps: at 64 the MCU-driven routine lost steps and failed with photoelectric errors. `PLR_RECOVER` still needs a supervised power-cut validation.
 
+## Kalico MCU firmware (experimental)
+
+The main and nozzle MCUs can run Kalico's own firmware instead of Creality's, ported from Jacob10383's `native-mcu-beta` (K2 Plus). The images are built from this repository (`config/k2/firmware`) and flashed from the T113 with the installer helper. The host supports both firmwares; the stock one stays the default and is unchanged.
+
+The host recognises Kalico's firmware by the `K2_MOTOR_LATCH_OPTIONAL_OID` constant both boards declare (`klippy/extras/k2_native.py`). From it, with no config change:
+
+- `[z_align]` runs Kalico's MCU routine: a fast drop to the bottom switch, then two slow passes that each retract `retract_dist` and approach again. The two passes must agree within `repeat_tolerance` (default 0.01 mm); after the last retry up to `repeat_max` (0.5 mm) is accepted with a warning. `printer.z_align.firmware` and `last_repeat_mm` report it.
+- The E motor tunnel uses USART3 (PB11/PB10) on the nozzle MCU, with a sequence number per command and a re-query of a lost reply instead of a resend.
+- The motor address pins at startup become one `motor_address_latch` command around the RS-485 discovery, instead of host-driven GPIOs. The latch holds the G-Code mutex and waits for moves.
+- The X/Y prime move of the first `G28` after a restart is skipped: the stock firmware needed it.
+
+Selected by the config: `config/k2/macros/native_mcu.cfg` replaces `macros/prtouch.cfg` in `printer.cfg`. It sets `[lis2dw] firmware: kalico`, z_align speeds and distances in real bed mm (the stock values are in Creality step units), and Kalico's `[load_cell_probe]` (CS1237 at 1280 SPS, trigger force in grams, tap analysis, circle retries with a nozzle wipe). With a `[load_cell_probe]` section, `[prtouch]` loads `prtouch_native.py`: the same `PRTOUCH_*` commands on top of the load cell probe. The nozzle touch then stops Z through Klippy's trsync between the two MCUs, not the stock wire.
+
+To go back to the stock firmware: flash it back with the helper and include `macros/prtouch.cfg` again.
+
+Not ported: Jacob's adaptive pressure advance (`kin_extruder.c`, `pa_tester`) and his generic MCU/serial changes. Hardware status: not yet tested on the K2 Pro; Jacob's values are from a K2 Plus.
+
 ## Host fan (CM5)
 
 The reference host is a Raspberry Pi **Compute Module 5** on a Waveshare **CM5-IO-BASE-A**. The board's 4-pin fan header is wired to the CM5's own `FAN_PWM` and `FAN_TACH` pins, not to an I2C fan controller like the EMC2301 of the CM4-IO-BASE-A. The kernel drives it through the `pwm-fan` driver: RP1 PWM channel 3, hwmon `pwmfan`, with the RPM taken from the RP1's tachometer counter. Out of the box it follows the trip points of the CPU thermal zone: off below 50 °C, then 75, 125, 175 and 250 of 255 at 50, 60, 67.5 and 75 °C.

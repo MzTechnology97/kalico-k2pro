@@ -50,6 +50,7 @@ class FakeNozzleMcu:
         self.script = []
         self.callbacks = {}
         self.sent = 0
+        self.constants = {}
         self._serial = self
         mcu = self
 
@@ -69,6 +70,9 @@ class FakeNozzleMcu:
 
     def create_oid(self):
         return 7
+
+    def get_constants(self):
+        return dict(self.constants)
 
     def register_config_callback(self, callback):
         self.config_callback = callback
