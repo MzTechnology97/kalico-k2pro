@@ -601,7 +601,12 @@ class ProbeCompensation:
 
 
 def load_config(config):
-    return AxisTwistCompensation(config)
+    manager = AxisTwistCompensation(config)
+    # K2-OpenHost: line calibration and map clearing, see axis_twist_line.py
+    from . import axis_twist_line
+
+    axis_twist_line.AxisTwistLine(manager)
+    return manager
 
 
 def load_config_prefix(config):
