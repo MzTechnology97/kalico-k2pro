@@ -6,6 +6,7 @@
 import logging
 import math
 
+from . import k2_native
 from .danger_options import get_danger_options
 from .motor_control import (
     MOTOR_COMMAND_TIMEOUT,
@@ -1053,8 +1054,12 @@ class PrinterHoming:
     def _prime_xy_home_once_after_restart(self, kin, axis_idx):
         if axis_idx not in (0, 1):
             return
-        # Only the K2 closed-loop motors need the first-home prime.
+        # Only the K2 closed-loop motors on the stock firmware need the
+        # first-home prime; Kalico's firmware keeps the DIR level in step.
         if self._lookup_motor_control() is None:
+            return
+        if k2_native.is_native(self.printer.lookup_object("mcu")):
+            self.consume_xy_startup_prime()
             return
         rail = kin.rails[axis_idx]
         hi = rail.get_homing_info()
@@ -1186,12 +1191,18 @@ class PrinterHoming:
         homing_state.set_axes([axis_idx])
         kin.home(homing_state)
 
+    def _nozzle_probe_homes_z(self):
+        # prtouch on the stock nozzle firmware, [load_cell_probe] on Kalico's
+        for section, default in (("prtouch", False), ("load_cell_probe", True)):
+            if self.config.has_section(section) and self.config.getsection(
+                    section).getboolean("register_as_probe", default):
+                return True
+        return False
+
     def _integrated_home_z(
             self, homing_state, kin, z_align, z_was_homed):
         # Clean before nozzle-contact homing; XY is already homed here.
-        if self.config.has_section("prtouch") and self.config.getsection(
-            "prtouch"
-        ).getboolean("register_as_probe", False):
+        if self._nozzle_probe_homes_z():
             self.printer.lookup_object("gcode").run_script_from_command(
                 "NOZZLE_CLEAN")
         if z_align is not None:

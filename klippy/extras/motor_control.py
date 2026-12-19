@@ -6,6 +6,7 @@ Do not edit directly; re-run the bundler to regenerate.
 """
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import logging
@@ -15,7 +16,7 @@ import struct
 import time
 from collections import deque
 from dataclasses import asdict, dataclass
-from extras import motion_limits, serial_485
+from extras import k2_native, motion_limits, serial_485
 from functools import partial
 from pathlib import Path
 from typing import Iterable
@@ -1377,6 +1378,72 @@ class MotorPinManager:
     def read_all(self) -> dict[str, int | None]:
         return {attr: self.state.get(attr) for attr in OUTPUT_PIN_OPTIONS}
 
+
+"""Motor address latch in Kalico's own main MCU firmware.
+
+From Jacob10383/kalico native-mcu-beta (src/stepper.c). The X/Y motor boards
+read their RS-485 address from their STEP/DIR inputs when the host sends the
+address broadcast. The main MCU presents those levels on the stepper pins and
+restores them afterwards, keeping its own DIR state in step, so no host-side
+pin objects share the stepper pins. With the stock firmware MotorPinManager
+does it from the host.
+"""
+
+LATCH_AXES = ("x", "y", "z", "z1")
+LATCH_OID_NONE = 0xFF
+LATCH_FORMAT = (
+    "motor_address_latch action=%c x_oid=%c y_oid=%c z_oid=%c z1_oid=%c")
+
+
+class MotorAddressLatch:
+    def __init__(self, printer, motor_axes=None):
+        self.printer = printer
+        if motor_axes is None:
+            motor_axes = KINEMATIC_AXES
+        self._motor_axes = tuple(
+            axis for axis in LATCH_AXES if axis in motor_axes)
+        self._command = None
+        self._oids = None
+
+    def _init_command(self):
+        if self._command is not None:
+            return
+        kin = self.printer.lookup_object("toolhead").get_kinematics()
+        steppers = {s.get_name(): s for s in kin.get_steppers()}
+        missing = ["stepper_" + axis for axis in self._motor_axes
+                   if "stepper_" + axis not in steppers]
+        if missing:
+            raise RuntimeError(
+                "motor address latch requires %s" % (", ".join(missing),))
+        selected = {axis: steppers["stepper_" + axis]
+                    for axis in self._motor_axes}
+        mcus = {s.get_mcu() for s in selected.values()}
+        if len(mcus) != 1:
+            raise RuntimeError(
+                "motor address latch requires the latched steppers on one MCU")
+        self._oids = [
+            selected[axis].get_oid() if axis in selected else LATCH_OID_NONE
+            for axis in LATCH_AXES]
+        self._command = next(iter(mcus)).lookup_command(LATCH_FORMAT)
+
+    @contextlib.contextmanager
+    def latched(self):
+        """Present the address levels for the duration of the block.
+
+        Holds the G-Code mutex and waits for motion to finish first, so no
+        move runs while the stepper pins carry the address.
+        """
+        self._init_command()
+        gcode = self.printer.lookup_object("gcode")
+        toolhead = self.printer.lookup_object("toolhead")
+        with gcode.get_mutex():
+            toolhead.wait_moves()
+            try:
+                self._command.send_wait_ack([0, *self._oids])
+                yield
+            finally:
+                self._command.send_wait_ack([1, *self._oids])
+
 # ──────────────────────────────────────────────────────────────────────────
 # motor_firmware_client
 # ──────────────────────────────────────────────────────────────────────────
@@ -2224,12 +2291,29 @@ class NozzleTransparentTransportAdapter:
     RESPONSE_FORMAT = "transparent_response oid=%c read=%*s"
     HOST_RESPONSE_GRACE = 0.250
     HOST_RESPONSE_MIN = 0.500
+    # Kalico's own nozzle firmware (src/k2_transparent.c, from Jacob10383's
+    # native-mcu-beta) forwards USART3 itself. It drops an outgoing message
+    # when its transmit buffer is full, which the load cell stream makes
+    # likely, and keeps the last reply: a missing reply is asked for again
+    # with transparent_query instead of sending the motor packet twice.
+    NATIVE_SEND_FORMAT = (
+        "transparent_send oid=%c seq=%c write=%*s timeout_ms=%u")
+    NATIVE_QUERY_FORMAT = "transparent_query oid=%c seq=%c"
+    # shortcut: USART3 pins are not reserved with [pins]; a config that also
+    # uses PB10/PB11 on the nozzle MCU is not caught here
+    NATIVE_RX_PIN = "PB11"
+    NATIVE_TX_PIN = "PB10"
+    REPLY_QUERY_TIMEOUT = 0.100
+    REPLY_QUERIES = 3
 
     def __init__(self, nozzle_mcu):
         self.nozzle_mcu = nozzle_mcu
         self.oid = int(self.nozzle_mcu.create_oid())
         self._cmd_queue = None
         self._send_cmd = None
+        self._query_cmd = None
+        self._native = False
+        self._seq = 0
         self._send_busy = False
         self.stats = TransparentTransportStats()
         self.nozzle_mcu.register_config_callback(self._build_config)
@@ -2252,6 +2336,16 @@ class NozzleTransparentTransportAdapter:
     def _build_config(self):
         if self._cmd_queue is None:
             self._cmd_queue = self.nozzle_mcu.alloc_command_queue()
+        self._native = k2_native.is_native(self.nozzle_mcu)
+        if self._native:
+            self.nozzle_mcu.add_config_cmd(
+                "config_transparent oid=%d rx_pin=%s tx_pin=%s"
+                % (self.oid, self.NATIVE_RX_PIN, self.NATIVE_TX_PIN))
+            self._send_cmd = self.nozzle_mcu.lookup_command(
+                self.NATIVE_SEND_FORMAT, cq=self._cmd_queue)
+            self._query_cmd = self.nozzle_mcu.lookup_command(
+                self.NATIVE_QUERY_FORMAT, cq=self._cmd_queue)
+            return
         self.nozzle_mcu.add_config_cmd("config_transparent oid=%d" % (self.oid,))
         self._send_cmd = self.nozzle_mcu.lookup_command(
             self.QUERY_FORMAT,
@@ -2305,6 +2399,39 @@ class NozzleTransparentTransportAdapter:
         finally:
             self.nozzle_mcu.register_response(None, response_name, self.oid)
 
+    def _exchange_native(self, packet: bytes, timeout_ms: int,
+                         response_timeout: float):
+        """Send one packet with a sequence number; ask again for a lost
+        reply. Returns the reply params or None."""
+        reactor = self.nozzle_mcu.get_printer().get_reactor()
+        serial = self.nozzle_mcu._serial
+        response_name = self.RESPONSE_FORMAT.split()[0]
+        self._seq = (self._seq + 1) & 0xff
+        seq = self._seq
+        completion = reactor.completion()
+
+        def handle_callback(params):
+            if params["seq"] == seq and not completion.test():
+                reactor.async_complete(completion, params)
+
+        cmds = [self.get_send_cmd()._cmd.encode(
+            [self.oid, seq, bytes(packet), timeout_ms])]
+        cmds += [self._query_cmd._cmd.encode([self.oid, seq])
+                 ] * self.REPLY_QUERIES
+        waits = [response_timeout] + [self.REPLY_QUERY_TIMEOUT
+                                      ] * self.REPLY_QUERIES
+        self.nozzle_mcu.register_response(
+            handle_callback, response_name, self.oid)
+        try:
+            for cmd, wait in zip(cmds, waits):
+                serial.raw_send_wait_ack(cmd, 0, 0, self._cmd_queue)
+                params = completion.wait(reactor.monotonic() + wait)
+                if params is not None:
+                    return params
+            return None
+        finally:
+            self.nozzle_mcu.register_response(None, response_name, self.oid)
+
     @staticmethod
     def _coerce_attempts(attempts: int) -> int:
         attempts = int(attempts)
@@ -2320,11 +2447,15 @@ class NozzleTransparentTransportAdapter:
         timeout_ms = max(1, int(float(timeout) * 1000.0))
         started = self._now()
         try:
-            params = self._wait_for_response(
-                self.get_send_cmd()._cmd.encode(
-                    [self.oid, bytes(packet), timeout_ms]),
-                response_timeout,
-            )
+            if self._native:
+                params = self._exchange_native(
+                    packet, timeout_ms, response_timeout)
+            else:
+                params = self._wait_for_response(
+                    self.get_send_cmd()._cmd.encode(
+                        [self.oid, bytes(packet), timeout_ms]),
+                    response_timeout,
+                )
         except Exception as exc:
             stats.send_errors += 1
             stats.note("send_error", self._now(), repr(exc))
@@ -2984,7 +3115,8 @@ class Mot2TempSensorHub:
 
 class MotorControlDebugSurfaceMixin:
     def _build_pin_io_snapshot(self) -> dict:
-        output_state = self.pin_manager.read_all()
+        output_state = (self.pin_manager.read_all()
+                        if self.pin_manager is not None else {})
         stall_state = self.stall_monitor.read_all()
         stall_by_option = {
             option: stall_state.get(axis)
@@ -3258,7 +3390,8 @@ class MotorControlDebugSurfaceMixin:
             "startup_step_count": len(self._startup_steps()),
             "startup_error": self._startup_error,
             "runtime_cfg_override_count": len(self._runtime_cfg_overrides),
-            "pin_state": self.pin_manager.read_all(),
+            "pin_state": (self.pin_manager.read_all()
+                          if self.pin_manager is not None else {}),
             "stall_state": self.stall_monitor.read_all(),
             "cut_check_active": bool(self.is_check_cut_pos_start),
             "cut_latched": bool(self.cut_state),
@@ -3510,7 +3643,14 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             self.registry,
             serial_transport=self.transport,
             extruder_transport=self.extruder_transport)
-        self.pin_manager = MotorPinManager(self.printer, self.config_model)
+        # The stock firmware needs host pins on the stepper STEP/DIR lines to
+        # set the motor addresses; Kalico's own firmware does it in the MCU.
+        # Which one runs is known once the MCU is identified, before its
+        # config is sent.
+        self.pin_manager = None
+        self.address_latch = None
+        self.printer.register_event_handler(
+            "klippy:mcu_identify", self._setup_address_pins)
         self.stall_monitor = MotorStallMonitor(
             config, replacement=self, config_model=self.config_model)
         self.cut_calibration = MotorCutCalibrationHelper(self)
@@ -4141,9 +4281,25 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         self._raise_calibration_usage(
             f"unsupported STAGE={stage!r}; use encoder|offset|1|2")
 
+    def _setup_address_pins(self):
+        if self.pin_manager is not None or self.address_latch is not None:
+            return
+        if k2_native.is_native(self.printer.lookup_object("mcu")):
+            self.address_latch = MotorAddressLatch(self.printer)
+        else:
+            self.pin_manager = MotorPinManager(self.printer, self.config_model)
+
+    def _set_motor_pin_dir(self):
+        if self.pin_manager is not None:
+            self.pin_manager.set_motor_pin_dir()
+
+    def _set_motor_pin_normal(self):
+        if self.pin_manager is not None:
+            self.pin_manager.set_motor_pin_normal()
+
     def _startup_steps(self):
         return (
-            ("pin_dir", self.pin_manager.set_motor_pin_dir),
+            ("pin_dir", self._set_motor_pin_dir),
             ("serial_target_discovery", self._startup_discover_serial_targets),
             ("extruder_target_discovery", self._startup_discover_extruder_target),
             ("stall_mode", self.axes.set_normal_stall_mode),
@@ -4156,7 +4312,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             ("protect_recheck", partial(
                 self._startup_recheck_axis_protection,
                 "motors", timeout=MOTOR_COMMAND_TIMEOUT)),
-            ("pin_normal", self.pin_manager.set_motor_pin_normal),
+            ("pin_normal", self._set_motor_pin_normal),
             ("apply_overrides", partial(
                 self._startup_apply_axis_set_overrides,
                 ALL_AXES,
@@ -4165,8 +4321,12 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         )
 
     def _startup_discover_serial_targets(self):
-        prepared = self.axes.prepare_serial_bus()
-        result = self.axes.probe_serial_axes(timeout=MOTOR_COMMAND_TIMEOUT)
+        latch = (self.address_latch.latched() if self.address_latch is not None
+                 else contextlib.nullcontext())
+        with latch:
+            prepared = self.axes.prepare_serial_bus()
+            result = self.axes.probe_serial_axes(
+                timeout=MOTOR_COMMAND_TIMEOUT)
         faulted = sorted(
             addr for addr, detail in result.items() if detail.get("faulted"))
         warned = sorted(

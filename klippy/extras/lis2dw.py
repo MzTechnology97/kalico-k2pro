@@ -262,9 +262,21 @@ class LIS2DW:
         return aqh
 
 
-def load_config(config):
+def _load(config):
+    # Kalico's own nozzle firmware speaks the sensor_bulk protocol
+    firmware = config.getchoice(
+        "firmware", {"creality": "creality", "kalico": "kalico"}, "creality"
+    )
+    if firmware == "kalico":
+        from . import lis2dw_kalico
+
+        return lis2dw_kalico.load_config(config)
     return LIS2DW(config)
+
+
+def load_config(config):
+    return _load(config)
 
 
 def load_config_prefix(config):
-    return LIS2DW(config)
+    return _load(config)

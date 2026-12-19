@@ -1088,6 +1088,10 @@ class PRTouchEndstopWrapper:
 
 
 def load_config(config):
+    if config.has_section('load_cell_probe'):
+        # Kalico's own nozzle firmware: the load cell probe does the probing
+        from . import prtouch_native
+        return prtouch_native.load_config(config)
     prtouch = PRTouchEndstopWrapper(config)
     if prtouch.register_as_probe:
         # PrinterProbe registers itself as "probe" through ProbeList
