@@ -717,7 +717,9 @@ Selected by the config: `config/k2/macros/native_mcu.cfg` replaces `macros/prtou
 
 To go back to the stock firmware: flash it back with the helper and include `macros/prtouch.cfg` again.
 
-Not ported: Jacob's adaptive pressure advance (`kin_extruder.c`, `pa_tester`) and his generic MCU/serial changes. Hardware status: not yet tested on the K2 Pro; Jacob's values are from a K2 Plus.
+Not ported: Jacob's adaptive pressure advance (`kin_extruder.c`, `pa_tester`) and his generic MCU/serial changes. Hardware status (K2 Pro, 2026-12-19): flashed at 230400 and printing. Motor startup, `G28`, the E motor tunnel, the CFS, the Cartographer mesh and `SHAPER_CALIBRATE` (no accelerometer drops while the load cell streams) work. `PRTOUCH_HOME` spreads 0.5-2 µm between taps (stock: about 2.5 µm), and the X twist measured with the native load cell matches the stock one within 4 µm. Native z_align and `mcu-kalico restore` are not tested yet.
+
+The z_offset moves when you switch firmware. The native probe finds the real contact point, while the stock prtouch triggered with the nozzle already pressing on the bed, and the old `[prtouch] z_offset` is no longer used. On our K2 Pro, `[load_cell_probe] z_offset: 0.040` (nozzle 0.04 mm lower) gave the same first layer as before with the slicer offsets unchanged. Start from there and check the first layer.
 
 ## Host fan (CM5)
 
