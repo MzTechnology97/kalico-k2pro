@@ -14,7 +14,6 @@
 import logging
 import random
 from statistics import median
-from types import SimpleNamespace
 
 _POST_HOME_LIFT = 3.0
 _STARTUP_TARE_DELAY = 1.0
@@ -226,7 +225,7 @@ class PRTouch:
         twist = self.printer.lookup_object('axis_twist_compensation', None)
         if twist is not None:
             epos[2] -= twist.get_z_compensation_value(
-                toolhead.get_position())
+                toolhead.get_position(), self._probe)
         return epos[:3]
 
     def _sample_gcmd(self, name, extra=None):
@@ -395,31 +394,25 @@ class PRTouch:
         "Calibrate axis twist using Cartographer scans and nozzle contacts.")
 
     def cmd_PRTOUCH_AXIS_TWIST_COMPENSATION(self, gcmd):
-        # Same command as prtouch.py on the stock firmware
+        # One line of Cartographer readings against nozzle contacts, stored
+        # as the Cartographer's map (axis_twist_line.py)
         self._require_probe()
-        macro = self._lookup_carto_macro(
-            'AxisTwistCompensationMacro', 'run', 'probe')
-        if macro is None:
+        if self.printer.lookup_object('axis_twist_compensation', None) is None:
             raise gcmd.error(
-                "prtouch: cartographer AxisTwistCompensationMacro not loaded")
-        original_probe = macro.probe
-
-        def prtouch_contact(**_kwargs):
-            # Cartographer >= 1.11 passes gcmd=<its MacroParams>: we keep ours.
-            trigger_z, _collected, _best = self._multi_sample_probe_z(gcmd)
-            self._retract_home_sample(gcmd)
-            return trigger_z - self.position_endstop
-
-        macro.probe = SimpleNamespace(
-            touch=original_probe.touch,
-            perform_scan=original_probe.perform_scan,
-            perform_touch=prtouch_contact)
-        try:
-            macro.run(gcmd)
-        except (RuntimeError, ValueError) as error:
-            raise gcmd.error(str(error)) from error
-        finally:
-            macro.probe = original_probe
+                "prtouch: [axis_twist_compensation] is not configured")
+        reference = self.probe_name
+        params = {
+            'PROBE': 'cartographer',
+            'SAMPLES': self.home_samples,
+            'SAMPLES_RESULT': 'median',
+            'SAMPLES_TOLERANCE': self.home_sample_range,
+            'SAMPLES_TOLERANCE_RETRIES': 3,
+        }
+        params.update(gcmd.get_command_parameters())
+        params['REFERENCE_PROBE'] = reference
+        self.gcode.run_script_from_command(
+            "AXIS_TWIST_COMPENSATION_LINE " + " ".join(
+                "%s=%s" % item for item in params.items()))
 
     def cmd_PRTOUCH_HOME(self, gcmd):
         self._require_probe()

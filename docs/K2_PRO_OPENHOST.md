@@ -691,6 +691,21 @@ PRTouch homes Z. The Cartographer uses the official [Cartographer3D plugin](http
 - `register_as_probe: False` is mixed mode: PRTouch stays the Z probe and the Cartographer scans the bed mesh. Verified on 2026-10-26. `klippy/extras/homing.py` asks for the scan model only when the Cartographer homes Z (`_scanner_homes_z`), and the `BED_MESH_CALIBRATE` wrapper in `macros/print.cfg` adds `PROBE=cartographer` so the mesh does not fall back to PRTouch.
 - `register_as_probe: True` makes the Cartographer the only probe. Not verified yet.
 
+### Axis twist compensation
+
+Kalico's `[axis_twist_compensation]` keeps one map per probe (KalicoCrew/kalico #1055). `AXIS_TWIST_COMPENSATION_CALIBRATE PROBE=cartographer REFERENCE_PROBE=<nozzle probe>` measures a full mesh with both probes; it needs `mesh_min`, `mesh_max` and `probe_count` (3 or more per axis) in the section, and its layout is fixed.
+
+`START_PRINT` calibrates before every print instead, because the X beam changes with the chamber temperature. That has to be short and over the print area, so `klippy/extras/axis_twist_line.py` adds two commands:
+
+- `AXIS_TWIST_COMPENSATION_LINE PROBE=<target> REFERENCE_PROBE=<name> [AXIS=X|Y] [START=<mm>] [END=<mm>] [LINE=<mm>] [SAMPLE_COUNT=5] [<probe_parameter>=<value>]` measures one line with the target probe, then with the reference probe, through Kalico's own two-pass calibration. The result is the target's map, constant across the other axis and held at its end values outside the line. `START`, `END` and `LINE` default to `calibrate_start_x`, `calibrate_end_x` and `calibrate_y` (or the `_y`/`_x` ones for `AXIS=Y`). A failed pass restores the previous map. `SAVE_CONFIG` stores the map like a full one.
+- `AXIS_TWIST_COMPENSATION_CLEAR [PROBE=<name>]` drops the active map of one probe, or of all. Saved maps come back at the next start.
+
+`PRTOUCH_AXIS_TWIST_COMPENSATION` runs the line command for the Cartographer against the nozzle probe (`prtouch`, or `load_cell_probe` with the Kalico MCU firmware), with `home_samples` contacts per point. With the Cartographer as the only probe, `START_PRINT` uses `REFERENCE_PROBE=cartographer_touch`.
+
+Line values saved by an older Kalico (`z_compensations`) are imported by Kalico for the default probe. When that probe is at the nozzle they are moved to the probe beside it, which they were measured for.
+
+Hardware status: not yet tested on the K2 Pro.
+
 
 ## Power-loss recovery on the K2 Pro
 
