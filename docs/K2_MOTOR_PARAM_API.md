@@ -170,7 +170,15 @@ The boot value of a parameter is what the axis holds after a power cycle and a K
 
 A boot value outside the bounds is reported as skipped and never written.
 
-Worth knowing: a Kalico restart alone does not undo a RAM write. The motors stay powered and the start-up writes only the configured overrides. A changed parameter without an override stays changed until `MOTOR_PARAM_RESTORE` or until the printer is powered off.
+### Start-up overrides, restarts and making a value permanent
+
+- A Kalico restart keeps the motors powered. The start-up writes the `[motor_control]` overrides that differ from what the motor holds, so a parameter with an override goes back to its configured value, and a parameter without an override keeps the value written at run time. A power cycle reloads everything from the motor flash, then the overrides.
+- A run-time value that differs from its override changes nothing in `motor_control.readiness`: the override check (`override_policy`) runs at start-up only, when the value is written back anyway. `motor_ready` stays true and homing is not blocked. `MOTOR_CFG_OVERRIDE_STATUS` shows the difference as a mismatch.
+- To keep a tuned value, put it in `[motor_control]` as `<axis>_<motor_map.json key>: <value>` (for example `x_controller_pos_loop_pid_param_kp: 280`) and restart. That is the existing start-up path, without bounds; the value lands in RAM at every start. Nothing here writes the motor flash, and `SAVE_CONFIG` does not cover `[motor_control]`.
+
+### How long a write blocks
+
+`MOTOR_PARAM_SET` holds the G-code queue for: the end of the queued moves, then 0.5 s, then three requests (write, apply, read-back) and one protection query per axis, a few milliseconds each on RS-485. The first write to an axis after a start adds the backup dump, 156 requests. Not timed on a printer yet.
 
 ### `MOTOR_TELEMETRY_START AXIS=<X|Y|E|XY|…> [SIGNALS=all] [DURATION=10] [RATE=100]`
 
