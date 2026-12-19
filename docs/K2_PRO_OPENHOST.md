@@ -684,6 +684,21 @@ A failed or unverified recheck leaves it `pending` and counts in `recheck_errors
 
 A failed poll never shuts the printer down by itself. The policies on confirmed faults are unchanged.
 
+## Motor parameters and telemetry (`MOTOR_PARAM_*`)
+
+`motor_control` reads every parameter of the X, Y and E motor controllers and writes a short allow-list of X/Y tuning parameters to their RAM, inside host-side bounds. The reference for commands, the K2 Pro parameter table, status fields and error codes is [K2 Pro motor parameter API](K2_MOTOR_PARAM_API.md).
+
+- The firmware checks no range, so the host does. Writes go to RAM only: this API never writes the motor flash, never resets it to factory values and never touches the protection settings.
+- The table is chosen by the parameter version the motor reports (id 0): 583 is the K2 Pro firmware `mot2_002_071`. Any other version (the K2 Plus `motor_map.json` data, for example) can be read but not written.
+- Writes are refused while printing, paused, homing or with a motor fault, and wait for the toolhead to stand still. The first write to an axis after a Kalico start saves a full backup to `motor_params/` next to `printer.cfg`.
+- A write re-initialises the motor controller, so X and Y lose their homed state: run `G28 X Y` afterwards (`motor_control.params.rehome_pending`).
+- `MOTOR_PARAM_RESTORE` writes the boot values back: the `[motor_control]` override when configured, else the value in the motor's flash. A Kalico restart alone does not undo a RAM write; a power cycle does.
+- Commands: `MOTOR_PARAM_GET`, `MOTOR_PARAM_DUMP`, `MOTOR_PARAM_SET`, `MOTOR_PARAM_RESTORE`, `MOTOR_TELEMETRY_START`, `MOTOR_TELEMETRY_STOP`.
+- Status: `motor_control.params`, `motor_control.param_api` (the table with bounds), `motor_control.telemetry` (measured sample rate and round trip).
+
+Not tested on hardware yet. The start-up overrides and `MOTOR_FLASH_PARAM` are unchanged and keep working without these bounds.
+
+
 ## Probe baseline and Cartographer
 
 PRTouch homes Z. The Cartographer uses the official [Cartographer3D plugin](https://github.com/Cartographer3D/cartographer3d-plugin) (see the [K2-OpenHost Cartographer guide](https://github.com/MzTechnology97/K2-OpenHost/blob/main/docs/en/CARTOGRAPHER.md)):
