@@ -1954,7 +1954,8 @@ class MotorFirmwareClient:
     def get_value(
             self, addr: int, index: int, *,
             timeout: float = MOTOR_COMMAND_TIMEOUT,
-            attempts: int = DEFAULT_ATTEMPTS) -> float:
+            attempts: int = DEFAULT_ATTEMPTS, fmt: str = "<f"):
+        # The answer is four raw bytes; fmt says how the index stores them.
         result, frame = self._acked_command(
             addr, FUNC_GET, bytes([int(index) & 0xFF]),
             timeout=timeout, attempts=attempts, label="get")
@@ -1963,7 +1964,7 @@ class MotorFirmwareClient:
             raise RuntimeError(
                 "unexpected get payload length=%d hex=%s"
                 % (len(frame["payload"]), frame["payload"].hex()))
-        return struct.unpack("<f", frame["payload"])[0]
+        return struct.unpack(fmt, frame["payload"])[0]
 
     def elec_offset_calibrate(self, addr: int,
                               timeout: float = MOTOR_CALIBRATION_TIMEOUT) -> dict:
@@ -3104,6 +3105,962 @@ class Mot2TempSensorHub:
             return False
 
 # ──────────────────────────────────────────────────────────────────────────
+# motor_param_api
+# ──────────────────────────────────────────────────────────────────────────
+
+"""K2-OpenHost: bounded access to the MOT2 controller parameters and GET
+telemetry, for tuning tools. Not part of the upstream bundle.
+
+Any parameter the firmware has can be read. Writes go to RAM only
+(sys_param), to X and Y only, to an allow-list and inside host-side bounds:
+the firmware checks nothing. docs/K2_MOTOR_PARAM_API.md is the reference.
+"""
+
+
+MOTOR_PARAM_API_VERSION = 1
+PARAM_WRITE_AXES = KINEMATIC_AXES
+# A write switches the power stage off and re-initialises the controller, so
+# it waits for the queued moves to end and then this long.
+PARAM_WRITE_SETTLE = 0.5
+# A dump gives up on an axis after this many reads in a row without answer.
+PARAM_DUMP_MAX_ERRORS = 3
+PARAM_WRITES_IN_STATUS = 20
+PRINT_ACTIVE_STATES = ("printing", "paused")
+
+
+class MotorParamError(RuntimeError):
+    """A refused or failed parameter request; ``code`` is stable."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__("%s: %s" % (code, message))
+        self.code = code
+
+
+@dataclass(frozen=True)
+class Mot2Param:
+    param_id: int
+    name: str
+    value_type: str
+    unit: str = ""
+    default_xy: object | None = None
+    default_e: object | None = None
+    minval: float | None = None
+    maxval: float | None = None
+    level: str | None = None
+
+    tolerance = None  # param_values_match() then uses its own 1e-6
+
+    @property
+    def writable(self) -> bool:
+        return self.level is not None
+
+
+def _m(*args) -> Mot2Param:
+    return Mot2Param(*args)
+
+
+# Parameters of the mot2_002_071 firmware (parameter version 583; K2 Pro X, Y
+# and E), from the registry the firmware builds at start: id, firmware name
+# with "." as "_", type, unit, default of the X/Y image, default of the E
+# image (None: not known), then min, max and level for the writable ones.
+# The defaults are what the firmware loads when its flash is invalid, not
+# what a given motor stores. The bounds are host-side, for X and Y, narrow
+# around the values in use today; they are not limits of the firmware.
+MOT2_071_PARAM_VERSION = 583
+MOT2_071_PARAMS = (
+    _m(0, "flash_param_version", "uint16_t", "", 583, 583),
+    _m(1, "boot_key", "uint16_t", "", 17030, 17030),
+    _m(2, "flash_key_write_retries_num", "uint16_t", "", 5, 5),
+    _m(3, "system_startup_delay_ms", "uint16_t", "ms", 100, 100),
+    _m(4, "pwm_period_s", "float", "s", 3.5e-05, 3.5e-05),
+    _m(5, "task_period_s", "float", "s", 0.00014, 0.00014),
+    _m(6, "use_default_param", "uint16_t", "", 0, 0),
+    _m(7, "singleturn_control_mode", "uint16_t", "", 1, 1),
+    _m(8, "elec_angle_calibration_standar_deg", "float", "deg", 15.0, 15.0),
+    _m(9, "elec_offset", "float", "deg", 0.0, 0.0),
+    _m(10, "phase_order_invert", "int16_t", "", 0, 1),
+    _m(11, "emergency_pin_mode", "uint16_t", "", 1, 1),
+    _m(12, "stall_mode", "uint16_t", "", 2, 2),
+    _m(13, "stall_cur_A", "float", "A", 0.7, 0.7),
+    _m(14, "stall_pos_err_rad", "float", "rad", 0.012, 0.015),
+    _m(20, "ud_cal_set", "float", "x24V", 0.15, 0.06),
+    _m(21, "motion_dir", "float", "", 1.0, 1.0),
+    _m(23, "encoder_calibtate_official_ud_cal_set", "float", "x24V", 0.15, 0.06),
+    _m(25, "elec_offset_err_deg", "float", "deg", 0.0, 0.0),
+    _m(26, "driver_board_power_supply_V", "float", "V", 24.0, 24.0),
+    _m(28, "driver_board_amp_gain", "float", "V/V", 20.0, 20.0),
+    _m(30, "driver_board_R_of_current_sample_ohm", "float", "ohm", 0.05, 0.02),
+    _m(41, "motor_R", "float", "ohm", 0.78, 2.0),
+    _m(42, "motor_L", "float", "H", 0.0014, 0.0012),
+    _m(43, "motor_Ke", "float", "V*s/rad", 0.0986761, 0.0463),
+    _m(63, "mcu_input_pulse_counter_trigger_mode", "uint16_t", "", 1, 1),
+    _m(64, "mcu_input_pulse_counter_filter_level", "uint16_t", "", 4, 4),
+    _m(66, "en_ffd_idiq", "uint16_t", "", 1, 1),
+    _m(67, "en_ffd_uduq", "uint16_t", "", 1, 1),
+    _m(70, "pos_kp", "float", "1/s", 300.0, 150.0, 150, 450, "standard"),
+    _m(86, "spd_kp", "float", "A*s/rad", 0.028, 0.15, 0.015, 0.06, "standard"),
+    _m(87, "spd_ki", "float", "A/rad", 6.0, 35.0, 2, 12, "standard"),
+    _m(89, "spd_kc", "float", "", 0.5, 0.3),
+    _m(94, "spd_fal_en", "uint16_t", "", 0, 1),
+    _m(95, "spd_fal_a", "float", "", 1.0, 0.8),
+    _m(97, "spd_fal_zoom", "float", "", 0.1, 0.1),
+    _m(102, "cur_kp", "float", "x24V/A", 2.5, 0.6, 1.75, 3.25, "expert"),
+    _m(103, "cur_ki", "float", "x24V/(A*s)", 200.0, 200.0, 140, 260, "expert"),
+    _m(105, "cur_kc", "float", "", 0.5, 0.3),
+    _m(110, "cur_fal_en", "uint16_t", "", 0, 0),
+    _m(111, "cur_fal_a", "float", "", 1.3, 1.2),
+    _m(113, "cur_fal_zoom", "float", "", 0.25, 0.25),
+    _m(116, "leso_b0k", "float", "", 1.0, 1.0, 0.5, 2.0, "standard"),
+    _m(117, "leso_b0", "float", "rad/s^2/A", 0.0, 0.0),
+    _m(118, "leso_z3k", "float", "", 0.0, 0.0, 0, 1, "experimental"),
+    _m(119, "leso_wp", "float", "rad/s", 4000.0, 4000.0, 2000, 6000, "experimental"),
+    _m(120, "leso_ws", "float", "rad/s", 4000.0, 4000.0, 2000, 6000, "experimental"),
+    _m(121, "leso_wd", "float", "rad/s", 400.0, 400.0, 200, 600, "experimental"),
+    _m(122, "fwc_en", "uint16_t", "", 1, 0, 0, 1, "experimental"),
+    # The only current limit the bus reaches, and it acts in field weakening
+    # only (above fwc_wm_base, fwc_en=1). The 5.5 A clamps of the speed loop
+    # and of the current reference are constants of the firmware, so the
+    # bound never goes above them.
+    _m(123, "fwc_I_max", "float", "A", 5.5, 2.5, 2.0, 5.5, "experimental"),
+    _m(125, "fwc_phi_e", "float", "", 0.0, 0.0),
+    _m(127, "fwc_wm_base", "float", "rad/s", 120.0, 100.0, 80, 160, "experimental"),
+    _m(128, "iaib_filter_en", "uint16_t", "", 0, 1, 0, 1, "standard"),
+    _m(130, "iaib_filter_fc", "float", "Hz", 6000.0, 6000.0, 3000, 10000, "standard"),
+    _m(168, "flashmg_checksum_restore_en", "uint16_t", "", None, None),
+    _m(173, "protect_en", "uint16_t", "", 1, 1),
+    _m(179, "protect_peak_overcurrent_A", "float", "A", 999.0, 999.0),
+    _m(180, "protect_continuous_overcurrent_A", "float", "A", 4.0, 2.5),
+    _m(181, "protect_continuous_overcurrent_time_s", "float", "s", 1.0, 6.0),
+    _m(182, "protect_speed_over_limit_rad_s", "float", "rad/s", 314.159, 104.72),
+    _m(183, "protect_speed_over_limit_time_s", "float", "s", 0.1, 0.1),
+    _m(187, "protect_pos_tracking_error_maximum_rad", "float", "rad", 0.3, 999.0, 0.2, 0.6, "standard"),
+    # The firmware default (0.01 s) is below the 0.05 s the analysis proposed:
+    # the bound starts there so that a motor on its default can be restored.
+    _m(188, "protect_pos_tracking_error_time_s", "float", "s", 0.01, 1.0, 0.01, 0.3, "standard"),
+    _m(189, "protect_power_voltage_min", "float", "V", 20.0, 20.0),
+    _m(190, "protect_mcu_temp_max", "float", "degC", 115.0, 115.0),
+    _m(191, "protect_err_code_backup", "uint32_t", "", 0, 0),
+    _m(192, "protect_warning_code_backup", "uint32_t", "", 0, 0),
+    _m(200, "step_subdivision", "uint16_t", "", 16, 16),
+    _m(204, "com_char_cmd_support", "uint16_t", "", 1, 1),
+    _m(217, "zazen_en", "uint16_t", "", 1, 1, 0, 1, "standard"),
+    _m(218, "zazen_trigger_time_s", "float", "s", 1.0, 1.0, 0.2, 5, "standard"),
+    _m(220, "zazen_gain_spd_kp", "float", "", 0.7, 0.5, 0.3, 1.0, "standard"),
+    _m(221, "zazen_gain_spd_ki", "float", "", 1.0, 0.5, 0.3, 1.0, "standard"),
+    _m(222, "zazen_gain_cur_kp", "float", "", 1.0, 1.0, 0.3, 1.0, "standard"),
+    _m(223, "zazen_gain_cur_ki", "float", "", 1.0, 1.0, 0.3, 1.0, "standard"),
+    _m(224, "flash_key", "uint16_t", "", 23333, 23333),
+    _m(225, "flash_checksum", "uint16_t", "", None, None),
+    _m(227, "protect_continuous_overcurrent_clear_time_s", "float", "s", 0.5, 0.5),
+)
+# Parameter version an axis reports (id 0) -> (firmware, table). An axis with
+# another version (K2 Plus 518, mot2_002_081 587) keeps the motor_map.json
+# ids, read-only.
+MOT2_PARAM_TABLES = {
+    MOT2_071_PARAM_VERSION: ("mot2_002_071", MOT2_071_PARAMS),
+}
+MOT2_VERSION_PARAM = MOT2_071_PARAMS[0]
+
+# GET (func 0x08) answers four raw bytes; these indices have a known type.
+# 11-13 are not analysed and 19 and above return the previous answer, so
+# they are never requested. name: (index, struct format, unit)
+MOT2_GET_SIGNALS = {
+    "pos_ref": (1, "<f", "rad"),
+    "spd_ref": (2, "<f", "rad/s"),
+    "id_ref": (3, "<f", "A"),
+    "iq_ref": (4, "<f", "A"),
+    "pos_fdb": (5, "<f", "rad"),
+    "spd_fdb": (6, "<f", "rad/s"),
+    "id_fdb": (7, "<f", "A"),
+    "iq_fdb": (8, "<f", "A"),
+    "phase_current_a": (9, "<f", "A"),
+    "phase_current_b": (10, "<f", "A"),
+    "stall_detected": (14, "<I", ""),
+    "encoder_single_turn": (15, "<i", "counts"),
+    "encoder_multi_turn": (16, "<i", "counts"),
+    "mcu_temperature": (GET_MCU_TEMP_INDEX, "<f", "degC"),
+    "supply_voltage": (18, "<f", "V"),
+}
+
+
+def check_param_write(entry: Mot2Param, axis: str, raw_value,
+                      experimental: bool = False):
+    """The value to write, or MotorParamError. No I/O."""
+    if axis not in PARAM_WRITE_AXES:
+        raise MotorParamError(
+            "axis_read_only", "%s is read-only in this API" % (axis.upper(),))
+    if not entry.writable:
+        raise MotorParamError(
+            "not_writable", "%s (id %d) is not on the write allow-list"
+            % (entry.name, entry.param_id))
+    if entry.level != "standard" and not experimental:
+        raise MotorParamError(
+            "needs_experimental", "%s is %s: add EXPERIMENTAL=1"
+            % (entry.name, entry.level))
+    try:
+        value = float(raw_value)
+    except (TypeError, ValueError):
+        value = math.nan
+    if not math.isfinite(value):
+        raise MotorParamError(
+            "bad_value", "%s needs a finite number, got %r"
+            % (entry.name, raw_value))
+    if entry.value_type != "float":
+        if value != int(value):
+            raise MotorParamError(
+                "bad_value", "%s needs an integer, got %r"
+                % (entry.name, raw_value))
+        value = int(value)
+    if not entry.minval <= value <= entry.maxval:
+        raise MotorParamError(
+            "out_of_bounds", "%s=%s is outside %s..%s"
+            % (entry.name, value, entry.minval, entry.maxval))
+    return value
+
+
+class MotorTelemetrySampler:
+    """Round-robin GET sampling of the motor controllers on a reactor timer.
+
+    One request at a time, the next when the answer is in or after 1/rate,
+    whichever is later: the answer time sets the real rate, which the status
+    reports. Samples are (time, print_time, rtt, axis, signal, value): host
+    monotonic time at the middle of the exchange, the MCU print time there,
+    the round trip in seconds. They stay in memory until the next start().
+    """
+
+    MAX_SAMPLES = 100000
+    MAX_ERRORS = 5
+
+    def __init__(self, replacement):
+        self.replacement = replacement
+        self.reactor = replacement.reactor
+        self._timer = self.reactor.register_timer(self._poll)
+        self._run = 0
+        self._mcu = None
+        self.state = "idle"
+        self._reset((), 0.0, 0.0)
+
+    def _reset(self, plan, duration, interval):
+        self.plan = tuple(plan)
+        self.duration = duration
+        self.interval = interval
+        self.samples = []
+        self.errors = self.busy = 0
+        self.last = {}
+        self.last_error = None
+        self.file = None
+        self.started = self.ended = None
+        self._consecutive = self._next = 0
+        self._rtt = [None, 0.0, None]  # min, sum, max
+
+    def start(self, axes, signals, duration=10.0, rate=100.0):
+        rep = self.replacement
+        if self.state == "running":
+            raise MotorParamError("busy", "telemetry is already running")
+        rep._param_require_not_printing()
+        if not (rep.is_ready and rep.motor_params_init):
+            raise MotorParamError("motor_not_ready", "motors are not ready")
+        names = [str(name).strip().lower() for name in signals]
+        if "all" in names:
+            names = list(MOT2_GET_SIGNALS)
+        unknown = [name for name in names if name not in MOT2_GET_SIGNALS]
+        if unknown or not names:
+            raise MotorParamError(
+                "unknown_signal", "use %s or all; got %s"
+                % (",".join(MOT2_GET_SIGNALS), ",".join(unknown) or "none"))
+        self._reset(
+            [(axis, name) + MOT2_GET_SIGNALS[name][:2]
+             for axis in axes for name in names],
+            float(duration), 1.0 / float(rate))
+        self._run += 1
+        self._mcu = rep.printer.lookup_object("mcu", None)
+        self.state = "running"
+        self.started = self.reactor.monotonic()
+        self.reactor.update_timer(self._timer, self.reactor.NOW)
+
+    def stop(self, state="stopped"):
+        if self.state == "running":
+            self.state = state
+            self.ended = self.reactor.monotonic()
+            self.reactor.update_timer(self._timer, self.reactor.NEVER)
+        return self.samples
+
+    def _stop_reason(self, now):
+        rep = self.replacement
+        if rep.printer.is_shutdown() or not (
+                rep.is_ready and rep.motor_params_init):
+            return "aborted"
+        if rep._print_state() in PRINT_ACTIVE_STATES:
+            return "aborted"
+        if self._consecutive >= self.MAX_ERRORS:
+            return "failed"
+        if len(self.samples) >= self.MAX_SAMPLES:
+            return "full"
+        if now - self.started >= self.duration:
+            return "done"
+        return None
+
+    def _stale_wake(self):
+        # This request waited for its answer across a stop(); a start() since
+        # then owns the timer, and its wake time must not be lost.
+        return (self.reactor.NOW if self.state == "running"
+                else self.reactor.NEVER)
+
+    def _poll(self, _eventtime):
+        if self.state != "running":
+            return self.reactor.NEVER
+        run = self._run
+        sent = self.reactor.monotonic()
+        reason = self._stop_reason(sent)
+        if reason is not None:
+            self.state, self.ended = reason, sent
+            return self.reactor.NEVER
+        axis, name, index, fmt = self.plan[self._next]
+        try:
+            target = self.replacement.axes.target(axis)
+            value = target.client.get_value(
+                target.addr, index, timeout=POLL_TIMEOUT, attempts=1,
+                fmt=fmt)
+        except TransportBusyError:
+            self.busy += 1
+            return self.reactor.monotonic() + POLL_BUSY_RETRY
+        except Exception as exc:
+            if run != self._run or self.state != "running":
+                return self._stale_wake()
+            self.errors += 1
+            self._consecutive += 1
+            self.last_error = scrub_error_text(exc)
+            return self.reactor.monotonic() + self.interval
+        done = self.reactor.monotonic()
+        if run != self._run or self.state != "running":
+            return self._stale_wake()
+        self._next = (self._next + 1) % len(self.plan)
+        self._consecutive = 0
+        rtt = done - sent
+        low, total, high = self._rtt
+        self._rtt = [rtt if low is None else min(low, rtt), total + rtt,
+                     rtt if high is None else max(high, rtt)]
+        mid = sent + rtt / 2.0
+        print_time = (self._mcu.estimated_print_time(mid)
+                      if self._mcu is not None else 0.0)
+        self.samples.append((mid, print_time, rtt, axis, name, value))
+        self.last = {**self.last,
+                     axis: {**self.last.get(axis, {}), name: value}}
+        return max(sent + self.interval, done)
+
+    def write_csv(self, path) -> str:
+        with open(path, "w") as handle:
+            handle.write("#time,print_time,rtt,axis,signal,value\n")
+            for sample in self.samples:
+                handle.write("%.6f,%.6f,%.6f,%s,%s,%r\n" % sample)
+        self.file = str(path)
+        return self.file
+
+    def get_status(self, eventtime=None):
+        end = self.ended
+        if end is None:
+            end = self.reactor.monotonic()
+        elapsed = 0.0 if self.started is None else max(0.0, end - self.started)
+        count = len(self.samples)
+        low, total, high = self._rtt
+        return finite_copy({
+            "state": self.state,
+            "plan": ["%s:%s" % item[:2] for item in self.plan],
+            "duration": self.duration,
+            "requested_rate": (round(1.0 / self.interval, 1)
+                               if self.interval else 0.0),
+            "samples": count,
+            "errors": self.errors,
+            "busy": self.busy,
+            "elapsed": round(elapsed, 3),
+            "rate_hz": round(count / elapsed, 1) if elapsed > 0.0 else 0.0,
+            "rtt_ms": None if not count else {
+                "min": round(low * 1000.0, 3),
+                "avg": round(total / count * 1000.0, 3),
+                "max": round(high * 1000.0, 3)},
+            "last": self.last,
+            "last_error": self.last_error,
+            "file": self.file,
+        })
+
+
+class MotorParamApiMixin:
+    def _init_param_api(self):
+        self._param_axes = {
+            axis: {"param_version": None, "firmware": None, "entries": (),
+                   "values": {}, "flash": {}, "errors": {}, "read_at": None,
+                   "backup_file": None}
+            for axis in ALL_AXES}
+        self._param_writes = deque(maxlen=100)
+        self._param_rehome = False
+        self.telemetry = MotorTelemetrySampler(self)
+        self.param_api_info = {
+            "version": MOTOR_PARAM_API_VERSION,
+            "write_axes": list(PARAM_WRITE_AXES),
+            "write_settle": PARAM_WRITE_SETTLE,
+            "tables": {
+                firmware: {
+                    "param_version": version,
+                    "params": {
+                        entry.name: {
+                            "id": entry.param_id,
+                            "key": self._param_key("x", entry),
+                            "type": entry.value_type,
+                            "unit": entry.unit,
+                            "default": {"xy": entry.default_xy,
+                                        "e": entry.default_e},
+                            "writable": entry.writable,
+                            "min": entry.minval,
+                            "max": entry.maxval,
+                            "level": entry.level,
+                        } for entry in entries},
+                } for version, (firmware, entries)
+                in MOT2_PARAM_TABLES.items()},
+            "telemetry_signals": {
+                name: {"index": index, "unit": unit,
+                       "type": "float" if fmt == "<f" else "int"}
+                for name, (index, fmt, unit) in MOT2_GET_SIGNALS.items()},
+        }
+
+    def _register_param_api_commands(self):
+        self._register_command_specs((
+            ("MOTOR_PARAM_GET", self.cmd_MOTOR_PARAM_GET,
+             "MOTOR_PARAM_GET AXIS=X|Y|E PARAM=<name|id> Read one motor "
+             "parameter from RAM and flash"),
+            ("MOTOR_PARAM_DUMP", self.cmd_MOTOR_PARAM_DUMP,
+             "MOTOR_PARAM_DUMP [AXIS=XYE] [FLASH=0] [SAVE=1] Read every "
+             "parameter of the motor firmware (SAVE=1: write a backup file)"),
+            ("MOTOR_PARAM_SET", self.cmd_MOTOR_PARAM_SET,
+             "MOTOR_PARAM_SET AXIS=X|Y|XY PARAM=<name> VALUE=<n> "
+             "[EXPERIMENTAL=1] Write an allow-listed parameter to RAM, "
+             "inside its bounds, at standstill"),
+            ("MOTOR_PARAM_RESTORE", self.cmd_MOTOR_PARAM_RESTORE,
+             "MOTOR_PARAM_RESTORE [AXIS=XY] Write the writable parameters "
+             "back to their boot values"),
+            ("MOTOR_TELEMETRY_START", self.cmd_MOTOR_TELEMETRY_START,
+             "MOTOR_TELEMETRY_START AXIS=X|Y|E [SIGNALS=<a,b|all>] "
+             "[DURATION=10] [RATE=100] Sample controller GET values"),
+            ("MOTOR_TELEMETRY_STOP", self.cmd_MOTOR_TELEMETRY_STOP,
+             "MOTOR_TELEMETRY_STOP [NAME=<suffix>] Stop sampling and write "
+             "/tmp/motor_telemetry-<suffix>.csv"),
+        ))
+
+    # --- state ----------------------------------------------------------------
+
+    def _print_state(self):
+        return getattr(
+            self.printer.lookup_object("print_stats", None), "state", None)
+
+    def _param_require_not_printing(self):
+        state = self._print_state()
+        if state in PRINT_ACTIVE_STATES:
+            raise MotorParamError("busy", "refused: %s" % (state,))
+
+    def _param_write_blockers(self, axes=PARAM_WRITE_AXES) -> list[str]:
+        """Why a parameter write is refused now; empty when allowed. No I/O."""
+        reasons = []
+        if self.printer.is_shutdown():
+            reasons.append("shutdown")
+        if not (self._startup_complete and self.is_ready
+                and self.motor_params_init):
+            reasons.append("motor_not_ready")
+        state = self._print_state()
+        if state in PRINT_ACTIVE_STATES:
+            reasons.append(state)
+        if self._is_homing_context_active():
+            reasons.append("homing")
+        if self._fault_cleanup_pending or any(
+                (self.motor_fault_detail.get(axis) or {}).get("active")
+                for axis in axes):
+            reasons.append("motor_fault")
+        if self.is_check_cut_pos_start:
+            reasons.append("cut_check")
+        return reasons
+
+    def _param_require_write_state(self, axes):
+        for axis in axes:
+            if axis not in PARAM_WRITE_AXES:
+                raise MotorParamError(
+                    "axis_read_only",
+                    "%s is read-only in this API" % (axis.upper(),))
+        reasons = self._param_write_blockers(axes)
+        if reasons:
+            raise MotorParamError("busy", "refused: " + ", ".join(reasons))
+
+    def _param_rehome_pending(self, eventtime) -> bool:
+        if self._param_rehome:
+            toolhead = self.printer.lookup_object("toolhead", None)
+            homed = ("" if toolhead is None else
+                     toolhead.get_status(eventtime).get("homed_axes", ""))
+            if "x" in homed and "y" in homed:
+                self._param_rehome = False
+        return self._param_rehome
+
+    # --- tables and reads -----------------------------------------------------
+
+    def _param_key(self, axis, entry):
+        param = self.registry.by_axis_id.get((axis, entry.param_id))
+        return None if param is None else param.key
+
+    def _param_read(self, axis, entry, flash=False):
+        target = self.axes.target(axis)
+        if axis == EXTRUDER_AXIS:
+            self._wait_protection_channel(axis)
+        read = (target.client.flash_param_read if flash
+                else target.client.sys_param_read)
+        if entry.value_type in ("uint32_t", "int32_t"):
+            # deserialize_value() has no 32-bit integers: decode them here
+            payload = bytes.fromhex(read(
+                target.addr, entry.param_id,
+                param_key=entry.name)["payload_hex"])
+            return int.from_bytes(
+                payload, "little",
+                signed=entry.value_type == "int32_t") if payload else None
+        return read(target.addr, entry.param_id, value_type=entry.value_type,
+                    param_key=entry.name)["value"]
+
+    def _param_entries(self, axis, refresh=False):
+        """Parameters of the firmware the axis reports; cached."""
+        state = self._param_axes[axis]
+        if refresh or state["param_version"] is None:
+            try:
+                version = self._param_read(axis, MOT2_VERSION_PARAM)
+            except Exception as exc:
+                raise MotorParamError(
+                    "read_failed", "%s did not report its parameter version"
+                    " (%s)" % (axis.upper(), scrub_error_text(exc))) from exc
+            if version is None:
+                raise MotorParamError(
+                    "read_failed", "%s did not report its parameter version"
+                    % (axis.upper(),))
+            firmware, entries = MOT2_PARAM_TABLES.get(
+                int(version), (None, None))
+            if entries is None:
+                entries = tuple(
+                    Mot2Param(param.param_id, param.key, param.value_type)
+                    for (owner, _id), param
+                    in sorted(self.registry.by_axis_id.items())
+                    if owner == axis)
+            state.update(param_version=int(version), firmware=firmware,
+                         entries=entries)
+        return state["entries"]
+
+    def _param_lookup(self, axis, token):
+        needle = str(token or "").strip().lower()
+        if not needle:
+            raise MotorParamError("unknown_param", "PARAM is required")
+        for entry in self._param_entries(axis):
+            names = [entry.name, str(entry.param_id)]
+            key = self._param_key(axis, entry)
+            if key:
+                names += [key, "%s_%s" % (axis, key)]
+            if needle in (name.lower() for name in names):
+                return entry
+        raise MotorParamError(
+            "unknown_param", "%s has no parameter %r"
+            % (axis.upper(), str(token)))
+
+    def _param_boot_value(self, axis, entry):
+        """What the axis holds after a power cycle and a Kalico start: the
+        [motor_control] override when there is one, else the flash value."""
+        param = self.registry.by_axis_id.get((axis, entry.param_id))
+        if param is not None and param.override_active:
+            value = coerce_override_value(param)
+            if value is not None:
+                return value
+        return self._param_axes[axis]["flash"].get(entry.name)
+
+    def _param_changed(self, axis) -> dict:
+        state = self._param_axes[axis]
+        changed = {}
+        if axis not in PARAM_WRITE_AXES:
+            return changed
+        for entry in state["entries"]:
+            value = state["values"].get(entry.name)
+            boot = self._param_boot_value(axis, entry)
+            if (entry.writable and value is not None and boot is not None
+                    and not param_values_match(value, boot, entry)):
+                changed[entry.name] = {"boot": boot, "value": value}
+        return changed
+
+    def _param_status(self, eventtime) -> dict:
+        axes = {}
+        for axis, state in self._param_axes.items():
+            axes[axis] = {
+                "param_version": state["param_version"],
+                "firmware": state["firmware"],
+                "writable": (axis in PARAM_WRITE_AXES
+                             and state["firmware"] is not None),
+                "read_at": state["read_at"],
+                "values": dict(state["values"]),
+                "flash": dict(state["flash"]),
+                "boot": {
+                    entry.name: self._param_boot_value(axis, entry)
+                    for entry in state["entries"]
+                    if entry.writable and axis in PARAM_WRITE_AXES},
+                "changed": self._param_changed(axis),
+                "errors": dict(state["errors"]),
+                "backup_file": state["backup_file"],
+            }
+        return finite_copy({
+            "write_blockers": self._param_write_blockers(),
+            "rehome_pending": self._param_rehome_pending(eventtime),
+            "writes": list(self._param_writes)[-PARAM_WRITES_IN_STATUS:],
+            "axes": axes,
+        })
+
+    # --- dump and backup ------------------------------------------------------
+
+    def param_dump(self, axes=ALL_AXES, flash=True, save=False,
+                   reason="dump") -> dict:
+        """Read every parameter of the axes into the cache. Refused during
+        a print: it holds the G-code queue for about a second per axis."""
+        self._param_require_not_printing()
+        axes = tuple(axes)
+        for axis in axes:
+            state = self._param_axes[axis]
+            values, flash_values, errors = {}, {}, {}
+            failures = 0
+            for entry in self._param_entries(axis, refresh=True):
+                stores = [(values, False)]
+                if flash:
+                    stores.append((flash_values, True))
+                for store, from_flash in stores:
+                    try:
+                        store[entry.name] = self._param_read(
+                            axis, entry, flash=from_flash)
+                        failures = 0
+                    except Exception as exc:
+                        errors[entry.name] = scrub_error_text(exc)
+                        failures += 1
+                if failures >= PARAM_DUMP_MAX_ERRORS:
+                    raise MotorParamError(
+                        "read_failed", "%s stopped answering at %s: %s"
+                        % (axis.upper(), entry.name, errors[entry.name]))
+            state.update(values=values, errors=errors,
+                         read_at=self.reactor.monotonic())
+            if flash:
+                state["flash"] = flash_values
+        path = self._param_save_backup(axes, reason) if save else None
+        return {"axes": axes, "file": path}
+
+    def _param_export(self, axis) -> dict:
+        state = self._param_axes[axis]
+        return {
+            "addr": self.axes.target(axis).addr,
+            "param_version": state["param_version"],
+            "firmware": state["firmware"],
+            "params": [{
+                "id": entry.param_id,
+                "name": entry.name,
+                "key": self._param_key(axis, entry),
+                "type": entry.value_type,
+                "ram": state["values"].get(entry.name),
+                "flash": state["flash"].get(entry.name),
+                "boot": self._param_boot_value(axis, entry),
+                "error": state["errors"].get(entry.name),
+            } for entry in state["entries"]],
+        }
+
+    def _param_backup_dir(self) -> Path:
+        config_file = self.printer.get_start_args()["config_file"]
+        return Path(config_file).expanduser().parent / "motor_params"
+
+    def _param_save_backup(self, axes, reason) -> str:
+        try:
+            directory = self._param_backup_dir()
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / ("motor_params-%s-%s.json" % (
+                time.strftime("%Y%m%d-%H%M%S"), "".join(axes)))
+            path.write_text(json.dumps(finite_copy({
+                "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                "reason": reason,
+                "axes": {axis: self._param_export(axis) for axis in axes},
+            }), indent=1))
+        except Exception as exc:
+            raise MotorParamError(
+                "backup_failed", "could not save the backup file: %s"
+                % (exc,)) from exc
+        for axis in axes:
+            self._param_axes[axis]["backup_file"] = str(path)
+        _klog("motor parameter backup (%s) saved to %s", reason, path)
+        return str(path)
+
+    # --- writes ---------------------------------------------------------------
+
+    def _param_require_table(self, axis):
+        self._param_entries(axis)
+        state = self._param_axes[axis]
+        if state["firmware"] is None:
+            raise MotorParamError(
+                "unsupported_firmware",
+                "%s reports parameter version %s: no bounds table for it, "
+                "writes are disabled"
+                % (axis.upper(), state["param_version"]))
+
+    def param_set(self, axes, name, raw_value, experimental=False) -> dict:
+        axes = tuple(axes)
+        self._param_require_write_state(axes)
+        plan = []
+        for axis in axes:
+            self._param_require_table(axis)
+            entry = self._param_lookup(axis, name)
+            plan.append((axis, entry, check_param_write(
+                entry, axis, raw_value, experimental)))
+        for axis, entry, _value in plan:
+            if not self._param_axes[axis]["backup_file"]:
+                self.param_dump((axis,), save=True,
+                                reason="before_first_write")
+            if self._param_boot_value(axis, entry) is None:
+                raise MotorParamError(
+                    "read_failed", "%s %s: its flash value could not be "
+                    "read, so it could not be restored"
+                    % (axis.upper(), entry.name))
+        return self._param_write(plan, "set")
+
+    def param_restore(self, axes=PARAM_WRITE_AXES) -> dict:
+        """Write back every writable parameter that differs from its boot
+        value. A boot value outside the bounds is skipped, never written."""
+        axes = tuple(axes)
+        self._param_require_write_state(axes)
+        plan, skipped = [], []
+        for axis in axes:
+            self._param_require_table(axis)
+            state = self._param_axes[axis]
+            for entry in state["entries"]:
+                if not entry.writable:
+                    continue
+                try:
+                    value = self._param_read(axis, entry)
+                    state["flash"][entry.name] = self._param_read(
+                        axis, entry, flash=True)
+                except Exception as exc:
+                    raise MotorParamError(
+                        "read_failed", "%s %s: %s" % (
+                            axis.upper(), entry.name,
+                            scrub_error_text(exc))) from exc
+                state["values"][entry.name] = value
+                boot = self._param_boot_value(axis, entry)
+                if value is None or boot is None:
+                    skipped.append({"axis": axis, "name": entry.name,
+                                    "reason": "read_failed: no value"})
+                elif not param_values_match(value, boot, entry):
+                    try:
+                        plan.append((axis, entry, check_param_write(
+                            entry, axis, boot, experimental=True)))
+                    except MotorParamError as exc:
+                        skipped.append({"axis": axis, "name": entry.name,
+                                        "reason": str(exc)})
+        result = (self._param_write(plan, "restore") if plan
+                  else {"writes": [], "rehome_required": False})
+        return {**result, "skipped": skipped}
+
+    def _param_write(self, plan, source) -> dict:
+        axes = tuple(dict.fromkeys(axis for axis, _entry, _value in plan))
+        toolhead = self.printer.lookup_object("toolhead")
+        toolhead.wait_moves()
+        self.reactor.pause(self.reactor.monotonic() + PARAM_WRITE_SETTLE)
+        self._param_require_write_state(axes)
+        _print_time, _est_print_time, lookahead_empty = toolhead.check_busy(
+            self.reactor.monotonic())
+        if not lookahead_empty:
+            raise MotorParamError("busy", "refused: toolhead is moving")
+        writes = []
+        try:
+            for axis, entry, value in plan:
+                state = self._param_axes[axis]
+                written = self._write_param_with_verification(
+                    self.registry.get_by_id(axis, entry.param_id), value)
+                readback = written["live_readback_value"]
+                record = {
+                    "axis": axis, "name": entry.name, "id": entry.param_id,
+                    "from": state["values"].get(entry.name), "to": value,
+                    "readback": readback, "verified": bool(written["success"]),
+                    "source": source, "at": self.reactor.monotonic(),
+                    "wall": time.time(),
+                }
+                if readback is not None:
+                    state["values"][entry.name] = readback
+                self._param_writes.append(record)
+                writes.append(record)
+                _klog("param %s axis=%s %s (id %d) %s -> %s readback=%s",
+                      source, axis, entry.name, entry.param_id,
+                      record["from"], value, readback)
+                if not written["success"]:
+                    raise MotorParamError(
+                        "verify_failed", "%s %s: wrote %s, read back %s (%s)"
+                        % (axis.upper(), entry.name, value, readback,
+                           written["write_error"] or written["apply_error"]
+                           or written["live_readback_error"] or "mismatch"))
+        finally:
+            if writes:
+                # The controller re-seeds its position reference from the
+                # encoder when the stage comes back on: X/Y must be homed
+                # again before the next move.
+                self._param_rehome = True
+                self._invalidate_axes_homing(KINEMATIC_AXES)
+        try:
+            detail = self._query_protection_axes(
+                axes, PROTECTION_QUERY_DATA, MOTOR_COMMAND_TIMEOUT,
+                "param_write")
+        except Exception as exc:
+            raise MotorParamError(
+                "fault_query_failed", "written, but the motor state could "
+                "not be read afterwards: %s" % (scrub_error_text(exc),)
+            ) from exc
+        faults = self._active_fault_details(detail)
+        if faults:
+            raise MotorParamError(
+                "motor_fault", "written, and the motor now reports: %s"
+                % (self._format_fault_summary(faults),))
+        return {"writes": writes, "rehome_required": True}
+
+    # --- G-code ---------------------------------------------------------------
+
+    def _param_dump_text(self, axis) -> str:
+        state = self._param_axes[axis]
+        fmt = self._format_readback_value
+        lines = ["%s: %s, parameter version %s, %d parameters" % (
+            axis.upper(), state["firmware"] or "unknown firmware (read-only)",
+            state["param_version"], len(state["entries"]))]
+        for entry in state["entries"]:
+            name = entry.name
+            if name in state["errors"]:
+                text = "error: %s" % (state["errors"][name],)
+            else:
+                text = "RAM=%s" % (fmt(state["values"].get(name)),)
+                if name in state["flash"]:
+                    text += " flash=%s" % (fmt(state["flash"][name]),)
+            if entry.writable and axis in PARAM_WRITE_AXES:
+                text += " [%s..%s %s]" % (
+                    entry.minval, entry.maxval, entry.level)
+            lines.append("%3d %s: %s" % (entry.param_id, name, text))
+        changed = self._param_changed(axis)
+        if changed:
+            lines.append("Differ from boot values: " + ", ".join(
+                "%s=%s (boot %s)" % (name, fmt(item["value"]),
+                                     fmt(item["boot"]))
+                for name, item in changed.items()))
+        return "\n".join(lines)
+
+    def cmd_MOTOR_PARAM_GET(self, gcmd):
+        try:
+            axes = self._parse_axis_spec(gcmd.get("AXIS", None))
+            if len(axes) != 1:
+                raise MotorParamError("bad_axis", "AXIS must be X, Y or E")
+            axis = axes[0]
+            entry = self._param_lookup(axis, gcmd.get("PARAM", None))
+            state = self._param_axes[axis]
+            value = self._param_read(axis, entry)
+            flash = self._param_read(axis, entry, flash=True)
+            state["values"][entry.name] = value
+            state["flash"][entry.name] = flash
+        except Exception as exc:
+            raise gcmd.error("MOTOR_PARAM_GET: %s" % (exc,))
+        text = "%s %s (id %d): RAM=%s flash=%s" % (
+            axis.upper(), entry.name, entry.param_id,
+            self._format_readback_value(value),
+            self._format_readback_value(flash))
+        if value is None:
+            text += " (no answer: not a parameter of this firmware)"
+        if entry.unit:
+            text += " %s" % (entry.unit,)
+        if entry.writable and axis in PARAM_WRITE_AXES:
+            text += " [%s..%s %s]" % (entry.minval, entry.maxval, entry.level)
+        gcmd.respond_info(text)
+
+    def cmd_MOTOR_PARAM_DUMP(self, gcmd):
+        try:
+            axes = self._parse_axis_spec(gcmd.get("AXIS", "XYE"))
+            result = self.param_dump(
+                axes, flash=bool(gcmd.get_int("FLASH", 1, minval=0, maxval=1)),
+                save=bool(gcmd.get_int("SAVE", 0, minval=0, maxval=1)))
+        except Exception as exc:
+            raise gcmd.error("MOTOR_PARAM_DUMP: %s" % (exc,))
+        for axis in axes:
+            gcmd.respond_info(self._param_dump_text(axis))
+        if result["file"]:
+            gcmd.respond_info("Saved to %s" % (result["file"],))
+
+    def _respond_param_writes(self, gcmd, result):
+        fmt = self._format_readback_value
+        for record in result["writes"]:
+            gcmd.respond_info("%s %s: %s -> %s (read back %s)" % (
+                record["axis"].upper(), record["name"], fmt(record["from"]),
+                fmt(record["to"]), fmt(record["readback"])))
+        for item in result.get("skipped", ()):
+            gcmd.respond_info("%s %s skipped: %s" % (
+                item["axis"].upper(), item["name"], item["reason"]))
+        if result["rehome_required"]:
+            gcmd.respond_info(
+                "X and Y are no longer homed: run G28 X Y before moving.")
+
+    def cmd_MOTOR_PARAM_SET(self, gcmd):
+        try:
+            axes = self._parse_axis_spec(gcmd.get("AXIS", None))
+            had_backup = {
+                axis: self._param_axes[axis]["backup_file"] for axis in axes}
+            result = self.param_set(
+                axes, gcmd.get("PARAM", None), gcmd.get("VALUE", None),
+                experimental=bool(gcmd.get_int(
+                    "EXPERIMENTAL", 0, minval=0, maxval=1)))
+        except Exception as exc:
+            raise gcmd.error("MOTOR_PARAM_SET: %s" % (exc,))
+        for axis in axes:
+            path = self._param_axes[axis]["backup_file"]
+            if path != had_backup[axis]:
+                gcmd.respond_info("%s backup before the first write: %s"
+                                  % (axis.upper(), path))
+        self._respond_param_writes(gcmd, result)
+
+    def cmd_MOTOR_PARAM_RESTORE(self, gcmd):
+        try:
+            result = self.param_restore(
+                self._parse_axis_spec(gcmd.get("AXIS", "XY")))
+        except Exception as exc:
+            raise gcmd.error("MOTOR_PARAM_RESTORE: %s" % (exc,))
+        if not result["writes"]:
+            gcmd.respond_info(
+                "MOTOR_PARAM_RESTORE: no writable parameter differs from "
+                "its boot value")
+        self._respond_param_writes(gcmd, result)
+
+    def cmd_MOTOR_TELEMETRY_START(self, gcmd):
+        try:
+            self.telemetry.start(
+                self._parse_axis_spec(gcmd.get("AXIS", None)),
+                gcmd.get("SIGNALS", "all").split(","),
+                duration=gcmd.get_float(
+                    "DURATION", 10.0, minval=0.1, maxval=600.0),
+                rate=gcmd.get_float("RATE", 100.0, minval=1.0, maxval=1000.0))
+        except Exception as exc:
+            raise gcmd.error("MOTOR_TELEMETRY_START: %s" % (exc,))
+        gcmd.respond_info(
+            "MOTOR_TELEMETRY_START: %d signal(s), up to %.1f s"
+            % (len(self.telemetry.plan), self.telemetry.duration))
+
+    def cmd_MOTOR_TELEMETRY_STOP(self, gcmd):
+        name = gcmd.get("NAME", time.strftime("%Y%m%d_%H%M%S"))
+        if not name.replace("-", "").replace("_", "").isalnum():
+            raise gcmd.error("MOTOR_TELEMETRY_STOP: invalid NAME")
+        try:
+            if self.telemetry.stop():
+                self.telemetry.write_csv(
+                    "/tmp/motor_telemetry-%s.csv" % (name,))
+        except Exception as exc:
+            raise gcmd.error("MOTOR_TELEMETRY_STOP: %s" % (exc,))
+        status = self.telemetry.get_status()
+        rtt = status["rtt_ms"]
+        gcmd.respond_info(
+            "MOTOR_TELEMETRY_STOP: %s, %d samples in %.2f s (%.1f/s), "
+            "%d errors, round trip %s%s" % (
+                status["state"], status["samples"], status["elapsed"],
+                status["rate_hz"], status["errors"],
+                "n/a" if rtt is None else "%.2f ms avg, %.2f ms max" % (
+                    rtt["avg"], rtt["max"]),
+                ", file %s" % (status["file"],) if status["file"] else ""))
+
+# ──────────────────────────────────────────────────────────────────────────
 # motor_control_debug_surface
 # ──────────────────────────────────────────────────────────────────────────
 
@@ -3621,7 +4578,7 @@ STARTUP_PROTOCOL_ERROR_RE = re.compile(
     r"func=0x([0-9a-fA-F]{2})$")
 
 
-class MotorControl(MotorControlDebugSurfaceMixin):
+class MotorControl(MotorParamApiMixin, MotorControlDebugSurfaceMixin):
     def __init__(self, config, registry_path: str | Path = DEFAULT_REGISTRY_PATH):
         self.config = config
         self.printer = config.get_printer()
@@ -3750,6 +4707,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         self.printer.register_event_handler(
             "serial_485:link_restored", self._handle_serial485_link_restored)
         self.stall_monitor.initialize()
+        self._init_param_api()
 
         self._register_commands()
 
@@ -3757,6 +4715,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         self._register_runtime_commands()
         self._register_calibration_commands()
         self._register_debug_commands()
+        self._register_param_api_commands()
 
     def _register_command_specs(self, specs):
         for name, handler, desc in specs:
@@ -5721,6 +6680,9 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                 else {"configured": False}),
             "stall_state": dict(self.stall_monitor.read_all()),
             "temperatures": self.temp_sensors.get_status(eventtime),
+            "params": self._param_status(eventtime),
+            "param_api": self.param_api_info,
+            "telemetry": self.telemetry.get_status(eventtime),
         }
 
     def note_stall_pin_event(self, axis: str, active: int, eventtime: float):
