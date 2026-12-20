@@ -217,7 +217,7 @@ One value per request (function `0x08`). The answer is four raw bytes.
 | `mcu_temperature` | 17 | float | °C |
 | `supply_voltage` | 18 | float | V |
 
-Indices 11 to 13 are not analysed and 19 and above return the previous answer, so they are never requested. The indices come from the analysis of 071. On the reference printer (081, 2026-12-20, motors at rest with the steppers off) 17 and 18 gave plausible, changing values (54-56 °C, 24.4 V). `iq_fdb` and `spd_fdb` returned one constant value per axis for 5 s, which fits a motor at rest but does not prove they follow the motor: check them during a move before relying on them.
+Indices 11 to 13 are not analysed and 19 and above return the previous answer, so they are never requested. The indices come from the analysis of 071. On the reference printer (081, 2026-12-20, steppers off after a Kalico restart) 17 and 18 gave plausible, changing values (53-56 °C, 24.1-24.5 V), and so did the phase currents 9 and 10, in steps of 0.806 mA (3.3 V / 4096 at 1 V/A on X/Y). Every controller variable (1 to 8, 15, 16) stayed at one constant value for 6 s: with the drives off the control loop does not update them. Sample with the steppers enabled; that they follow the motor during a move is not tested yet.
 
 ### Rate
 
@@ -237,6 +237,7 @@ Rates reached with `RATE=1000`, four signals, printer idle, no errors, the RS-48
 | X | 577 |
 | X and Y | 593 |
 | E | 219 |
+| X, Y and E, all 15 signals | 373 |
 
 Ask for 500 at most on X/Y and 200 on E; more only queues.
 
@@ -405,14 +406,11 @@ The parameter table comes from a static analysis of the firmware image. Where it
 
 - start-up with this code: overrides verified, no write needed, motors ready;
 - X, Y and E report parameter version 587; every id of the table answered on RAM and flash, no read error;
-- `MOTOR_PARAM_DUMP SAVE=1` and its backup file;
+- `MOTOR_PARAM_DUMP SAVE=1` and its backup file, first through the read-only `motor_map.json` path, then with the 081 table: 77 parameters per axis, no read error, 1.5 s for three axes, no writable parameter different from its boot value;
 - telemetry on X, Y and E at the rates above, no error, the RS-485 link stayed `ok`.
-
-That run used the code before the 081 table existed, so it went through the read-only `motor_map.json` path; the 081 table itself is checked against that dump, not run.
 
 **Not tested on hardware:**
 
-- a dump with the 081 table;
 - a RAM write end to end on 081: that the value reads back, that the motor holds afterwards, that no fault follows;
 - the position shift after a write, which decides whether re-homing is really needed;
 - the GET signals other than 17 and 18 during motion;
