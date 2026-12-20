@@ -306,9 +306,13 @@ def test_motor_control_status_is_cached_and_serializable(h):
         _startup_error=None,
         stall_monitor=SimpleNamespace(read_all=lambda: {"x": 0}),
         temp_sensors=h.hub,
+        _param_status=lambda eventtime: {"axes": {}},
+        param_api_info={"version": mc.MOTOR_PARAM_API_VERSION},
+        telemetry=mc.MotorTelemetrySampler(h.replacement),
     )
     before = list(h.queries)
     status = mc.MotorControl.get_status(fake, 100.0)
+    assert status["telemetry"]["state"] == "idle"
     assert status["faults"]["e"]["query_age"] == 5.0
     assert status["faults"]["x"]["queried"] is False
     assert status["temperatures"]["x"]["valid"] is True
