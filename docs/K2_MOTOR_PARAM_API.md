@@ -416,7 +416,8 @@ The parameter table comes from a static analysis of the firmware image. Where it
 
 The two telemetry runs of that test cannot rank the two values. Each request reads one signal, so `pos_ref` and `pos_fdb` are about 1.7 ms apart, and at 47 rad/s that alone is 0.08 rad, the size of the difference between them. Tuning needs both positions from one moment: the 10-tick buffers of 081 (`0x15`, `0x16`) or a measurement off the motor, such as the accelerometer.
 
+- `MOTOR_PARAM_SET AXIS=XY PARAM=pos_kp VALUE=280`: one backup per axis, both read back, `G28 X Y`, moves along Y and both diagonals at 300 mm/s, then `MOTOR_PARAM_RESTORE` on both axes and `G28 X Y`. No fault.
+
 **Not tested on hardware:**
 
-- a write on Y, and on both axes at once;
 - telemetry with the CFS busy.
