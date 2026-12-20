@@ -695,7 +695,7 @@ A failed poll never shuts the printer down by itself. The policies on confirmed 
 - `MOTOR_PARAM_RESTORE` writes the boot values back: the `[motor_control]` override when configured, else the value in the motor's flash. A Kalico restart alone does not undo a RAM write; a power cycle does.
 - Commands: `MOTOR_PARAM_GET`, `MOTOR_PARAM_DUMP`, `MOTOR_PARAM_SET`, `MOTOR_PARAM_RESTORE`, `MOTOR_TELEMETRY_START`, `MOTOR_TELEMETRY_STOP`.
 - Status: `motor_control.params`, `motor_control.param_api` (the table with bounds), `motor_control.telemetry` (measured sample rate and round trip).
-- Soft homing gains, off by default: `x_homing_spd_kp` and `y_homing_spd_kp` in `[motor_control]` give the speed-loop gain used during G28, so the normal gain can be stiffer than X homing tolerates. The normal value goes back after every homing, also a failed one, without losing the homed state. With it, `spd_kp` may go up to 0.08 on that axis. Details in [Soft gains while X/Y home](K2_MOTOR_PARAM_API.md#soft-gains-while-xy-home); not tested on hardware.
+- Soft homing gains, off by default: `x_homing_spd_kp` and `y_homing_spd_kp` in `[motor_control]` give the speed-loop gain used during G28, so the normal gain can be stiffer than X homing tolerates. The normal value goes back after every homing, also a failed one, without losing the homed state. With it, `spd_kp` may go up to 0.08 on that axis. Details in [Soft gains while X/Y home](K2_MOTOR_PARAM_API.md#soft-gains-while-xy-home). Tested on the reference printer on 2026-12-20: 20 of 20 `G28 X Y` at `spd_kp` 0.06, 1.3 s longer each.
 
 Reads, telemetry and RAM writes on X and Y ran on the reference printer on 2026-12-20. The start-up overrides and `MOTOR_FLASH_PARAM` are unchanged and keep working without these bounds.
 

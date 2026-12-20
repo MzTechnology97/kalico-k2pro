@@ -4118,7 +4118,8 @@ class MotorParamApiMixin:
         if entry.unit:
             text += " %s" % (entry.unit,)
         if entry.writable and axis in PARAM_WRITE_AXES:
-            text += " [%s..%s %s]" % (entry.minval, entry.maxval, entry.level)
+            text += " [%s..%s %s]" % (
+                entry.minval, self._param_maxval(axis, entry), entry.level)
         gcmd.respond_info(text)
 
     def cmd_MOTOR_PARAM_DUMP(self, gcmd):

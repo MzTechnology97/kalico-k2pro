@@ -119,6 +119,18 @@ def test_spd_kp_above_006_needs_soft_homing_on_that_axis(tmp_path):
         rig.control.param_set(("x",), "spd_kp", 0.081)
     assert "0.015..0.08" in str(excinfo.value)
     assert "[0.015..0.08 standard]" in rig.control._param_dump_text("x")
+    gcmd = type(
+        "C",
+        (),
+        {
+            "get": lambda _s, k, d=None: {"AXIS": "X", "PARAM": "spd_kp"}.get(
+                k, d
+            ),
+            "respond_info": lambda _s, text: rig.messages.append(text),
+        },
+    )()
+    rig.control.cmd_MOTOR_PARAM_GET(gcmd)
+    assert "[0.015..0.08 standard]" in rig.messages[-1]
 
 
 def test_without_the_option_nothing_changes(tmp_path):
