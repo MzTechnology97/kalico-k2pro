@@ -74,13 +74,13 @@ The bounds are host-side, for X and Y, narrow around the values in use. They are
 | 66 | `en_ffd_idiq` | uint16_t |  | 1 | 1 |  | read-only | `controller_param_en_feedforward_idiq` |
 | 67 | `en_ffd_uduq` | uint16_t |  | 1 | 1 |  | read-only | `controller_param_en_feedforward_uduq` |
 | 70 | `pos_kp` | float | 1/s | 300 | 150 | 150 … 450 | standard | `controller_pos_loop_pid_param_kp` |
-| 86 | `spd_kp` | float | A*s/rad | 0.028 | 0.15 | 0.015 … 0.06 | standard | `controller_spd_loop_pid_param_kp` |
+| 86 | `spd_kp` | float | A*s/rad | 0.028 | 0.15 | 0.015 … 0.06, 0.08 with soft homing gains | standard | `controller_spd_loop_pid_param_kp` |
 | 87 | `spd_ki` | float | A/rad | 6 | 35 | 2 … 12 | standard | `controller_spd_loop_pid_param_ki` |
 | 89 | `spd_kc` | float |  | 0.5 | 0.3 |  | read-only | `controller_spd_loop_pid_param_kc` |
 | 94 | `spd_fal_en` | uint16_t |  | 0 | 1 |  | read-only | `controller_spd_loop_pid_fal_param_en` |
 | 95 | `spd_fal_a` | float |  | 1 | 0.8 |  | read-only | `controller_spd_loop_pid_fal_param_a` |
 | 97 | `spd_fal_zoom` | float |  | 0.1 | 0.1 |  | read-only | `controller_spd_loop_pid_fal_param_zoom` |
-| 102 | `cur_kp` | float | x24V/A | 2.5 | 0.6 | 1.75 … 3.25 | expert | `controller_cur_loop_pid_param_kp` |
+| 102 | `cur_kp` | float | x24V/A | 2.5 | 0.6 | 1.75 … 4.0 | expert | `controller_cur_loop_pid_param_kp` |
 | 103 | `cur_ki` | float | x24V/(A*s) | 200 | 200 | 140 … 260 | expert | `controller_cur_loop_pid_param_ki` |
 | 105 | `cur_kc` | float |  | 0.5 | 0.3 |  | read-only | `controller_cur_loop_pid_param_kc` |
 | 110 | `cur_fal_en` | uint16_t |  | 0 | 0 |  | read-only | `controller_cur_loop_pid_fal_param_en` |
@@ -89,8 +89,8 @@ The bounds are host-side, for X and Y, narrow around the values in use. They are
 | 116 | `leso_b0k` | float |  | 1 | 1 | 0.5 … 2 | standard | `controller_leso_param_b0k` |
 | 117 | `leso_b0` | float | rad/s^2/A | 0 | 0 |  | read-only | `controller_leso_param_b0` |
 | 118 | `leso_z3k` | float |  | 0 | 0 | 0 … 1 | experimental | `controller_leso_param_z3k` |
-| 119 | `leso_wp` | float | rad/s | 4000 | 4000 | 2000 … 6000 | experimental | `controller_leso_param_wp` |
-| 120 | `leso_ws` | float | rad/s | 4000 | 4000 | 2000 … 6000 | experimental | `controller_leso_param_ws` |
+| 119 | `leso_wp` | float | rad/s | 4000 | 4000 | 2000 … 10000 | experimental | `controller_leso_param_wp` |
+| 120 | `leso_ws` | float | rad/s | 4000 | 4000 | 2000 … 10000 | experimental | `controller_leso_param_ws` |
 | 121 | `leso_wd` | float | rad/s | 400 | 400 | 200 … 600 | experimental | `controller_leso_param_wd` |
 | 122 | `fwc_en` | uint16_t |  | 1 | 0 | 0 … 1 | experimental | `controller_fwc_param_en` |
 | 123 | `fwc_I_max` | float | A | 5.5 | 2.5 | 2 … 5.5 | experimental | `controller_fwc_param_I_max` |
@@ -181,6 +181,27 @@ A boot value outside the bounds is reported as skipped and never written.
 - A run-time value that differs from its override changes nothing in `motor_control.readiness`: the override check (`override_policy`) runs at start-up only, when the value is written back anyway. `motor_ready` stays true and homing is not blocked. `MOTOR_CFG_OVERRIDE_STATUS` shows the difference as a mismatch.
 - To keep a tuned value, put it in `[motor_control]` as `<axis>_<motor_map.json key>: <value>` (for example `x_controller_pos_loop_pid_param_kp: 280`) and restart. That is the existing start-up path, without bounds; the value lands in RAM at every start. Nothing here writes the motor flash, and `SAVE_CONFIG` does not cover `[motor_control]`.
 
+### Soft gains while X/Y home
+
+A stiffer speed loop moves better but makes X homing fail: the stall detector, which the K2 Pro uses as the X/Y endstop, fires early. Measured on the reference printer (2026-12-20): stall events per X homing rise from 3 at `spd_kp` 0.032 to 5.5 at 0.05 and 7.5 at 0.055, and at 0.06 X homing fails with "No trigger on x after full movement". Soft homing gains split the two: one value while homing, another for everything else.
+
+```ini
+[motor_control]
+x_controller_spd_loop_pid_param_kp: 0.06
+x_homing_spd_kp: 0.032
+y_controller_spd_loop_pid_param_kp: 0.06
+y_homing_spd_kp: 0.032
+```
+
+- `<axis>_homing_spd_kp` (X and Y, 0.015 … 0.06) is off when absent; without it start-up and homing are unchanged. It needs the start-up override of the same parameter on that axis, or Kalico does not start: if Kalico stops with the soft value in a motor, the next start writes the override over it.
+- Every G28 session that homes X or Y (`G28`, `G28 X Y`, also inside `START_PRINT`) writes the soft values to RAM before it puts the X/Y motors in homing stall mode, and writes back the values RAM held before, after it puts the stall mode back. That is the value from `MOTOR_PARAM_SET` if one was set, else the start-up value. The same happens when the homing fails or aborts.
+- These two writes keep the homed state. The restore after homing re-seeds the position reference: on the reference printer it moved both motors by 0.001 rad, about 0.006 mm of belt, in the same direction on every G28 (2026-12-20). That is well under the homing repeatability, and the next G28 starts from the endstops again. A session that homes Z only, as when `START_PRINT` homes Z with X and Y already homed, writes nothing to the X/Y motors; in a full `G28` the Z homing runs with the soft values.
+- If the soft values cannot be written, the homing is refused and what was written is put back. If the values cannot be put back (a motor fault, no answer), X and Y lose their homed state, the console shows an error, and `motor_control.params.homing_gains` keeps the values to restore: the next G28 retries.
+- With the option on an axis, `MOTOR_PARAM_SET` accepts `spd_kp` up to 0.08 on that axis.
+- Cost: each of the two steps waits for the queued moves to end, then 0.5 s, then a read, a write, an apply and a read-back per motor, and one protection query. `G28 X Y` took 5.23 s instead of 3.96 s on the reference printer, 1.3 s more.
+
+Tested on the reference K2 Pro (2026-12-20), X/Y only, with `spd_kp` 0.06 and `x/y_homing_spd_kp` 0.032: 20 of 20 `G28 X Y` homed, no fault, `spd_kp` read back 0.06 on both motors after every one, `homed_axes` stayed `xy`, nothing left to restore. At 0.06 without this option X homing failed. Distance between the two endstop triggers of one homing: X 0.06 to 0.09 mm, Y 0.09 to 0.13 mm. Not tested: a homing that fails or aborts with the option on, a full `START_PRINT`.
+
 ### How long a write blocks
 
 `MOTOR_PARAM_SET` holds the G-code queue for: the end of the queued moves, then 0.5 s, then three requests (write, apply, read-back) and one protection query per axis, a few milliseconds each on RS-485. The first write to an axis after a start adds the backup dump, 156 requests. Not timed on a printer yet.
@@ -260,7 +281,8 @@ Read with Moonraker: `GET /printer/objects/query?motor_control=params,param_api,
 | --- | --- |
 | `write_blockers` | why a write would be refused now; empty when allowed. Values: `shutdown`, `motor_not_ready`, `printing`, `paused`, `homing`, `motor_fault`, `cut_check` |
 | `rehome_pending` | true from a write until X and Y are homed again |
-| `writes` | the last 20 writes: `axis`, `name`, `id`, `from`, `to`, `readback`, `verified`, `source` (`set` or `restore`), `at` (host monotonic seconds), `wall` (Unix time) |
+| `homing_gains` | `config`: the soft values by axis; `saved`: the values to put back after the current or a failed homing; `last_error` |
+| `writes` | the last 20 writes: `axis`, `name`, `id`, `from`, `to`, `readback`, `verified`, `source` (`set`, `restore`, `homing_soft` or `homing_restore`), `at` (host monotonic seconds), `wall` (Unix time) |
 | `axes.<x\|y\|e>` | per axis, below |
 
 Per axis:
@@ -390,6 +412,7 @@ The parameter table comes from a static analysis of the firmware image. Where it
 - the allow-list, the levels and the bounds, also for restore;
 - the refusals of rule 5, the wait for standstill, the backup before the first write;
 - the loss of the homed state after a write and `rehome_pending`;
+- soft homing gains: apply and restore around the homing stall mode, restore after a failed homing, refusal and restore when the soft write fails, report and retry when the restore fails;
 - `MOTOR_TELEMETRY_START` / `MOTOR_TELEMETRY_STOP`, the CSV, the measured rate;
 - the status fields `params`, `param_api`, `telemetry`.
 

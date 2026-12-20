@@ -3126,6 +3126,11 @@ PARAM_WRITE_SETTLE = 0.5
 PARAM_DUMP_MAX_ERRORS = 3
 PARAM_WRITES_IN_STATUS = 20
 PRINT_ACTIVE_STATES = ("printing", "paused")
+# Parameters [motor_control] can soften while X/Y home: <axis>_homing_<name>.
+HOMING_GAIN_PARAMS = ("spd_kp",)
+# Above the table bound of 0.06 X homing sees spurious stalls (2026-12-20):
+# allowed only on an axis that homes with a soft spd_kp.
+SPD_KP_MAX_SOFT_HOMING = 0.08
 
 
 class MotorParamError(RuntimeError):
@@ -3204,7 +3209,7 @@ MOT2_071_PARAMS = (
     _m(94, "spd_fal_en", "uint16_t", "", 0, 1),
     _m(95, "spd_fal_a", "float", "", 1.0, 0.8),
     _m(97, "spd_fal_zoom", "float", "", 0.1, 0.1),
-    _m(102, "cur_kp", "float", "x24V/A", 2.5, 0.6, 1.75, 3.25, "expert"),
+    _m(102, "cur_kp", "float", "x24V/A", 2.5, 0.6, 1.75, 4.0, "expert"),
     _m(103, "cur_ki", "float", "x24V/(A*s)", 200.0, 200.0, 140, 260, "expert"),
     _m(105, "cur_kc", "float", "", 0.5, 0.3),
     _m(110, "cur_fal_en", "uint16_t", "", 0, 0),
@@ -3213,8 +3218,8 @@ MOT2_071_PARAMS = (
     _m(116, "leso_b0k", "float", "", 1.0, 1.0, 0.5, 2.0, "standard"),
     _m(117, "leso_b0", "float", "rad/s^2/A", 0.0, 0.0),
     _m(118, "leso_z3k", "float", "", 0.0, 0.0, 0, 1, "experimental"),
-    _m(119, "leso_wp", "float", "rad/s", 4000.0, 4000.0, 2000, 6000, "experimental"),
-    _m(120, "leso_ws", "float", "rad/s", 4000.0, 4000.0, 2000, 6000, "experimental"),
+    _m(119, "leso_wp", "float", "rad/s", 4000.0, 4000.0, 2000, 10000, "experimental"),
+    _m(120, "leso_ws", "float", "rad/s", 4000.0, 4000.0, 2000, 10000, "experimental"),
     _m(121, "leso_wd", "float", "rad/s", 400.0, 400.0, 200, 600, "experimental"),
     _m(122, "fwc_en", "uint16_t", "", 1, 0, 0, 1, "experimental"),
     # The only current limit the bus reaches, and it acts in field weakening
@@ -3291,7 +3296,7 @@ MOT2_GET_SIGNALS = {
 
 
 def check_param_write(entry: Mot2Param, axis: str, raw_value,
-                      experimental: bool = False):
+                      experimental: bool = False, maxval=None):
     """The value to write, or MotorParamError. No I/O."""
     if axis not in PARAM_WRITE_AXES:
         raise MotorParamError(
@@ -3318,10 +3323,11 @@ def check_param_write(entry: Mot2Param, axis: str, raw_value,
                 "bad_value", "%s needs an integer, got %r"
                 % (entry.name, raw_value))
         value = int(value)
-    if not entry.minval <= value <= entry.maxval:
+    maxval = entry.maxval if maxval is None else maxval
+    if not entry.minval <= value <= maxval:
         raise MotorParamError(
             "out_of_bounds", "%s=%s is outside %s..%s"
-            % (entry.name, value, entry.minval, entry.maxval))
+            % (entry.name, value, entry.minval, maxval))
     return value
 
 
@@ -3500,6 +3506,9 @@ class MotorParamApiMixin:
             for axis in ALL_AXES}
         self._param_writes = deque(maxlen=100)
         self._param_rehome = False
+        self._homing_gains = {}
+        self._homing_saved = {}
+        self._homing_gain_error = None
         self.telemetry = MotorTelemetrySampler(self)
         self.param_api_info = {
             "version": MOTOR_PARAM_API_VERSION,
@@ -3584,13 +3593,17 @@ class MotorParamApiMixin:
             reasons.append("cut_check")
         return reasons
 
-    def _param_require_write_state(self, axes):
+    def _param_require_write_state(self, axes, homing=False):
         for axis in axes:
             if axis not in PARAM_WRITE_AXES:
                 raise MotorParamError(
                     "axis_read_only",
                     "%s is read-only in this API" % (axis.upper(),))
         reasons = self._param_write_blockers(axes)
+        if homing:
+            # G28 runs inside START_PRINT too
+            reasons = [reason for reason in reasons if reason not in (
+                "homing", *PRINT_ACTIVE_STATES)]
         if reasons:
             raise MotorParamError("busy", "refused: " + ", ".join(reasons))
 
@@ -3713,6 +3726,7 @@ class MotorParamApiMixin:
             "write_blockers": self._param_write_blockers(),
             "rehome_pending": self._param_rehome_pending(eventtime),
             "writes": list(self._param_writes)[-PARAM_WRITES_IN_STATUS:],
+            "homing_gains": self._homing_gains_status(),
             "axes": axes,
         })
 
@@ -3813,7 +3827,8 @@ class MotorParamApiMixin:
             self._param_require_table(axis)
             entry = self._param_lookup(axis, name)
             plan.append((axis, entry, check_param_write(
-                entry, axis, raw_value, experimental)))
+                entry, axis, raw_value, experimental,
+                self._param_maxval(axis, entry))))
         for axis, entry, _value in plan:
             if not self._param_axes[axis]["backup_file"]:
                 self.param_dump((axis,), save=True,
@@ -3854,7 +3869,8 @@ class MotorParamApiMixin:
                 elif not param_values_match(value, boot, entry):
                     try:
                         plan.append((axis, entry, check_param_write(
-                            entry, axis, boot, experimental=True)))
+                            entry, axis, boot, experimental=True,
+                            maxval=self._param_maxval(axis, entry))))
                     except MotorParamError as exc:
                         skipped.append({"axis": axis, "name": entry.name,
                                         "reason": str(exc)})
@@ -3862,12 +3878,25 @@ class MotorParamApiMixin:
                   else {"writes": [], "rehome_required": False})
         return {**result, "skipped": skipped}
 
-    def _param_write(self, plan, source) -> dict:
+    def _param_write(self, plan, source, homing=False) -> dict:
+        """homing=True: soft gains around X/Y homing. On success homed_axes
+        stays (a re-init at rest moved the encoder 0.0001 mm, 2026-12-20);
+        on any failure X/Y are unhomed, as after every other write."""
+        if not homing:
+            return self._param_write_now(plan, source)
+        try:
+            return self._param_write_now(plan, source, homing=True)
+        except Exception:
+            self._param_rehome = True
+            self._invalidate_axes_homing(KINEMATIC_AXES)
+            raise
+
+    def _param_write_now(self, plan, source, homing=False) -> dict:
         axes = tuple(dict.fromkeys(axis for axis, _entry, _value in plan))
         toolhead = self.printer.lookup_object("toolhead")
         toolhead.wait_moves()
         self.reactor.pause(self.reactor.monotonic() + PARAM_WRITE_SETTLE)
-        self._param_require_write_state(axes)
+        self._param_require_write_state(axes, homing)
         _print_time, _est_print_time, lookahead_empty = toolhead.check_busy(
             self.reactor.monotonic())
         if not lookahead_empty:
@@ -3888,6 +3917,9 @@ class MotorParamApiMixin:
                 }
                 if readback is not None:
                     state["values"][entry.name] = readback
+                if not homing:
+                    # a value set by hand is what homing must restore
+                    self._homing_saved.get(axis, {}).pop(entry.name, None)
                 self._param_writes.append(record)
                 writes.append(record)
                 _klog("param %s axis=%s %s (id %d) %s -> %s readback=%s",
@@ -3900,7 +3932,7 @@ class MotorParamApiMixin:
                            written["write_error"] or written["apply_error"]
                            or written["live_readback_error"] or "mismatch"))
         finally:
-            if writes:
+            if writes and not homing:
                 # The controller re-seeds its position reference from the
                 # encoder when the stage comes back on: X/Y must be homed
                 # again before the next move.
@@ -3920,7 +3952,119 @@ class MotorParamApiMixin:
             raise MotorParamError(
                 "motor_fault", "written, and the motor now reports: %s"
                 % (self._format_fault_summary(faults),))
-        return {"writes": writes, "rehome_required": True}
+        return {"writes": writes, "rehome_required": not homing}
+
+    # --- soft gains while X/Y home ---------------------------------------------
+
+    def _init_homing_gains(self, config):
+        """[motor_control] <axis>_homing_<name>: a value written to RAM
+        before X/Y homing and replaced by the previous value after it."""
+        self._homing_gains = {}
+        table = {entry.name: entry for entry in MOT2_071_PARAMS}
+        for axis in PARAM_WRITE_AXES:
+            for name in HOMING_GAIN_PARAMS:
+                option = "%s_homing_%s" % (axis, name)
+                entry = table[name]
+                value = config.getfloat(option, None, minval=entry.minval,
+                                        maxval=entry.maxval)
+                if value is None:
+                    continue
+                param = self.registry.by_axis_id.get((axis, entry.param_id))
+                if param is None or not param.override_active:
+                    # the start-up override is what puts the normal value
+                    # back after a crash left the soft one in the motor
+                    raise config.error(
+                        "%s needs %s_%s in [motor_control]"
+                        % (option, axis, param.cfg_key if param else name))
+                self._homing_gains.setdefault(axis, {})[name] = value
+        self._homing_saved = {}
+        self._homing_gain_error = None
+
+    def _param_maxval(self, axis, entry):
+        if entry.name == "spd_kp" and "spd_kp" in getattr(
+                self, "_homing_gains", {}).get(axis, {}):
+            return SPD_KP_MAX_SOFT_HOMING
+        return entry.maxval
+
+    def _homing_gain_plan(self, values):
+        plan = []
+        for axis, items in sorted(values.items()):
+            for name, value in sorted(items.items()):
+                plan.append((axis, self._param_lookup(axis, name), value))
+        return plan
+
+    def homing_gains_apply(self):
+        """Before a G28 session: remember the RAM values, write the soft
+        ones. A failure restores what it can and refuses the homing."""
+        if not getattr(self, "_homing_gains", None):
+            return
+        try:
+            plan = []
+            for axis, items in sorted(self._homing_gains.items()):
+                self._param_require_table(axis)
+                saved = self._homing_saved.setdefault(axis, {})
+                for name, value in sorted(items.items()):
+                    entry = self._param_lookup(axis, name)
+                    current = self._param_read(axis, entry)
+                    if current is None:
+                        raise MotorParamError(
+                            "read_failed", "%s %s: no value"
+                            % (axis.upper(), name))
+                    # a value kept from a failed restore wins over RAM,
+                    # which then still holds the soft value
+                    saved.setdefault(name, current)
+                    if not param_values_match(current, value, entry):
+                        plan.append((axis, entry, value))
+            if plan:
+                self._param_write(plan, "homing_soft", homing=True)
+        except Exception as exc:
+            text = scrub_error_text(exc)
+            self._homing_gain_error = text
+            self._record_event("homing_gains_failed", "xy", result=text)
+            # the session has not started: put back what was written
+            self.homing_gains_restore()
+            raise self.printer.command_error(
+                "Homing refused: the soft homing gains could not be written "
+                "(%s)" % (text,)) from exc
+
+    def homing_gains_restore(self):
+        """After a G28 session, failed or not: write the saved values back.
+        A failure unhomes X/Y, is reported, and keeps the saved values for
+        the next attempt."""
+        saved = getattr(self, "_homing_saved", None)
+        if not saved or not any(saved.values()):
+            return
+        try:
+            plan = [(axis, entry, value) for axis, entry, value
+                    in self._homing_gain_plan(saved)
+                    if not param_values_match(
+                        self._homing_gains[axis][entry.name], value, entry)]
+            if plan:
+                self._param_write(plan, "homing_restore", homing=True)
+        except Exception as exc:
+            text = scrub_error_text(exc)
+            self._homing_gain_error = text
+            self._record_event("homing_gains_failed", "xy", result=text)
+            self._param_rehome = True
+            self._invalidate_axes_homing(KINEMATIC_AXES)
+            _klog("homing gains not restored: %s", text,
+                  level=logging.warning)
+            self.printer.lookup_object("gcode").respond_raw(
+                "!! The soft homing gains are still in the X/Y motors (%s). "
+                "X and Y are unhomed: the next G28 X Y retries the restore."
+                % (text,))
+            return
+        self._homing_saved = {}
+        self._homing_gain_error = None
+
+    def _homing_gains_status(self) -> dict:
+        return {
+            "config": {axis: dict(items) for axis, items
+                       in getattr(self, "_homing_gains", {}).items()},
+            "saved": {axis: dict(items) for axis, items
+                      in getattr(self, "_homing_saved", {}).items()},
+            "last_error": getattr(self, "_homing_gain_error", None),
+        }
 
     # --- G-code ---------------------------------------------------------------
 
@@ -3940,7 +4084,8 @@ class MotorParamApiMixin:
                     text += " flash=%s" % (fmt(state["flash"][name]),)
             if entry.writable and axis in PARAM_WRITE_AXES:
                 text += " [%s..%s %s]" % (
-                    entry.minval, entry.maxval, entry.level)
+                    entry.minval, self._param_maxval(axis, entry),
+                    entry.level)
             lines.append("%3d %s: %s" % (entry.param_id, name, text))
         changed = self._param_changed(axis)
         if changed:
@@ -3973,7 +4118,8 @@ class MotorParamApiMixin:
         if entry.unit:
             text += " %s" % (entry.unit,)
         if entry.writable and axis in PARAM_WRITE_AXES:
-            text += " [%s..%s %s]" % (entry.minval, entry.maxval, entry.level)
+            text += " [%s..%s %s]" % (
+                entry.minval, self._param_maxval(axis, entry), entry.level)
         gcmd.respond_info(text)
 
     def cmd_MOTOR_PARAM_DUMP(self, gcmd):
@@ -4715,6 +4861,7 @@ class MotorControl(MotorParamApiMixin, MotorControlDebugSurfaceMixin):
             "serial_485:link_restored", self._handle_serial485_link_restored)
         self.stall_monitor.initialize()
         self._init_param_api()
+        self._init_homing_gains(config)
 
         self._register_commands()
 
@@ -5792,7 +5939,24 @@ class MotorControl(MotorParamApiMixin, MotorControlDebugSurfaceMixin):
 
     def set_homing_stall_mode(
             self, mode: int, timeout: float = MOTOR_COMMAND_TIMEOUT):
-        return self.axes.set_homing_stall_mode(int(mode), timeout=timeout)
+        # Every managed G28 session starts with stall mode 1 and ends with 2,
+        # on success and on abort. The soft homing gains go in before the
+        # stall mode and come out after it, so no gain write lands between
+        # the two. A session that homes Z only (START_PRINT, X/Y parked)
+        # leaves the X/Y drives alone; restore then has nothing saved.
+        mode = int(mode)
+        if mode == 1 and {"X", "Y"} & set(self.printer.lookup_object(
+                "homing").get_session_axes()):
+            self.homing_gains_apply()
+        try:
+            return self.axes.set_homing_stall_mode(mode, timeout=timeout)
+        except Exception:
+            if mode == 1:
+                self.homing_gains_restore()
+            raise
+        finally:
+            if mode == 2:
+                self.homing_gains_restore()
 
     def query_protection_status(self, axes=ALL_AXES,
                                 data: int = PROTECTION_QUERY_DATA,
