@@ -412,8 +412,11 @@ The parameter table comes from a static analysis of the firmware image. Where it
 - telemetry during X/Y moves after `G28 X Y`: the controller signals follow the motion; one request in 5640 waited 0.5 s;
 - one RAM write on X with the value it already had (`zazen_trigger_time_s` 1.0), the toolhead at rest at X150 Y150: verified read-back, backup file, no fault on any axis, 0.93 s for the command, `homed_axes` cleared. The encoders moved 0.0001 mm on X and nothing on Y, and the next `G28 X Y` triggered the endstops where they triggered before the write. With the motor at rest the re-initialisation does not move it; the re-home stays because a motor under load or in motion was not tested.
 
+- a write that changes a value: `pos_kp` 300 to 280 on X, `G28 X Y`, four 100 mm moves at 300 mm/s with telemetry, then `MOTOR_PARAM_RESTORE` (280 back to 300, read back, `changed` empty on X and Y) and `G28 X Y`. No fault at any point; the endstops triggered within 0.03 mm of the previous homing.
+
+The two telemetry runs of that test cannot rank the two values. Each request reads one signal, so `pos_ref` and `pos_fdb` are about 1.7 ms apart, and at 47 rad/s that alone is 0.08 rad, the size of the difference between them. Tuning needs both positions from one moment: the 10-tick buffers of 081 (`0x15`, `0x16`) or a measurement off the motor, such as the accelerometer.
+
 **Not tested on hardware:**
 
-- a write that changes a value, and `MOTOR_PARAM_RESTORE` after it;
 - a write on Y, and on both axes at once;
 - telemetry with the CFS busy.
