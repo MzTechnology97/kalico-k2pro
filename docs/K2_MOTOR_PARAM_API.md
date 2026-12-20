@@ -28,7 +28,7 @@ The table is chosen by what each motor reports: its parameter version (id 0, `fl
 | 587 | `mot2_002_081` (the X, Y and E motors of the reference K2 Pro, read 2026-12-20) | the same, without id 204 | X and Y, allow-list |
 | anything else (518 in `motor_map.json`) | not known to this API | the ids and names of `motor_map.json` | none: `unsupported_firmware` |
 
-The 081 table is the 071 one: the two parameter registries, extracted from the firmware images, have the same ids, types and sizes apart from id 204, and the reference printer's motors answer exactly those ids with values that fit their names. What 081 does on a write was not analysed apart from 071, so the first write on a printer is the test (see the last section).
+The 081 table is the 071 one: the two parameter registries, extracted from the firmware images, have the same ids, types and sizes apart from id 204, and the reference printer's motors answer exactly those ids with values that fit their names. A static analysis of 081 against 071 (2026-12-20) found the write path unchanged: a RAM write (`0x06`/1) disables the drive, stores the value without a range check, re-initialises the controller and re-enables the drive if no fault is latched; apply (`0x06`/3) is the same as in 071. The defaults, the control step and the protections are the same too. 081 adds read-only diagnostic commands `0x13` to `0x16` (a snapshot at a protection trip, and the last 10 task ticks of position and speed); this API does not use them. The first write on a printer is still the hardware test (see the last section).
 
 So a K2 Plus keeps what it had: the same ids, readable under their `motor_map.json` names, and no write through this API. The start-up overrides of `[motor_control]` and the commands that existed before are unchanged on every printer.
 
@@ -379,7 +379,7 @@ The parameter table comes from a static analysis of the firmware image. Where it
 - `motor_map.json` has the K2 Plus ids. It lacks id 227 (`protect_continuous_overcurrent_clear_time_s`), which exists in 071 and 081. Id 227 is read through this API and is not writable.
 - The analysis proposes 0.05 s as the lower bound of the tracking error time. The firmware default is 0.01 s, so the bound is 0.01 s: a motor on its default must stay restorable.
 - The start-up overrides of `[motor_control]` are written without bounds, as before. This change does not touch them.
-- `MOTOR_FLASH_PARAM` and `MOTOR_READ_PARAM`, the older debug commands, are unchanged. `MOTOR_FLASH_PARAM` writes any parameter of `motor_map.json` without bounds and writes the flash with `COMMIT=1`. They are not part of this API; tuning tools must not use them.
+- `MOTOR_FLASH_PARAM` and `MOTOR_READ_PARAM`, the older debug commands, are unchanged. `MOTOR_FLASH_PARAM` writes any parameter of `motor_map.json` without bounds and writes the flash with `COMMIT=1`. They are not part of this API; tuning tools must not use them. On 081 the single-parameter flash write (`0x07`/5) only changes RAM, but `COMMIT=1` also sends save-all (`0x07`/3), which stores every value in RAM, start-up overrides included.
 
 ## Implemented, not implemented, not tested
 
