@@ -217,7 +217,7 @@ One value per request (function `0x08`). The answer is four raw bytes.
 | `mcu_temperature` | 17 | float | °C |
 | `supply_voltage` | 18 | float | V |
 
-Indices 11 to 13 are not analysed and 19 and above return the previous answer, so they are never requested. The indices come from the analysis of 071. On the reference printer (081, 2026-12-20, steppers off after a Kalico restart) 17 and 18 gave plausible, changing values (53-56 °C, 24.1-24.5 V), and so did the phase currents 9 and 10, in steps of 0.806 mA (3.3 V / 4096 at 1 V/A on X/Y). Every controller variable (1 to 8, 15, 16) stayed at one constant value for 6 s: with the drives off the control loop does not update them. Sample with the steppers enabled; that they follow the motor during a move is not tested yet.
+Indices 11 to 13 are not analysed and 19 and above return the previous answer, so they are never requested. The indices come from the analysis of 071. On the reference printer (081, 2026-12-20, steppers off after a Kalico restart) 17 and 18 gave plausible, changing values (53-56 °C, 24.1-24.5 V), and so did the phase currents 9 and 10, in steps of 0.806 mA (3.3 V / 4096 at 1 V/A on X/Y). Every controller variable (1 to 8, 15, 16) stayed at one constant value for 6 s: with the drives off the control loop does not update them. Sample with the steppers enabled. During X/Y moves (same day, up to 300 mm/s) all of them followed the motion: `spd_fdb` peaked at 47.5 rad/s on a pure X move and 67 rad/s on a diagonal, which is what CoreXY gives at 300 mm/s with a 40 mm rotation distance, and `iq_fdb` peaked at about 0.3 A.
 
 ### Rate
 
@@ -238,6 +238,7 @@ Rates reached with `RATE=1000`, four signals, printer idle, no errors, the RS-48
 | X and Y | 593 |
 | E | 219 |
 | X, Y and E, all 15 signals | 373 |
+| X and Y during moves, six signals | 400 |
 
 Ask for 500 at most on X/Y and 200 on E; more only queues.
 
@@ -407,11 +408,11 @@ The parameter table comes from a static analysis of the firmware image. Where it
 - start-up with this code: overrides verified, no write needed, motors ready;
 - X, Y and E report parameter version 587; every id of the table answered on RAM and flash, no read error;
 - `MOTOR_PARAM_DUMP SAVE=1` and its backup file, first through the read-only `motor_map.json` path, then with the 081 table: 77 parameters per axis, no read error, 1.5 s for three axes, no writable parameter different from its boot value;
-- telemetry on X, Y and E at the rates above, no error, the RS-485 link stayed `ok`.
+- telemetry on X, Y and E at the rates above, no error, the RS-485 link stayed `ok`;
+- telemetry during X/Y moves after `G28 X Y`: the controller signals follow the motion; one request in 5640 waited 0.5 s.
 
 **Not tested on hardware:**
 
 - a RAM write end to end on 081: that the value reads back, that the motor holds afterwards, that no fault follows;
 - the position shift after a write, which decides whether re-homing is really needed;
-- the GET signals other than 17 and 18 during motion;
-- telemetry during moves, and with the CFS busy.
+- telemetry with the CFS busy.
