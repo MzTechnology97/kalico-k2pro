@@ -50,7 +50,11 @@ class Rig(Harness):
         self.events = []
         self.stall_calls = []
         self.stall_error = None
+        self.session_axes = ("X", "Y")
         objects = {
+            "homing": type(
+                "H", (), {"get_session_axes": lambda _s: self.session_axes}
+            )(),
             "toolhead": self.toolhead,
             "print_stats": self.print_stats,
             "gcode": type("G", (), {"respond_raw": self.messages.append})(),
@@ -166,6 +170,18 @@ def test_soft_gains_bracket_the_stall_mode_and_keep_homed_axes(rig):
         "homing_restore",
         "homing_restore",
     ]
+
+
+def test_a_z_only_session_leaves_the_xy_drives_alone(rig):
+    rig.session_axes = ("Z",)
+    rig.control.set_homing_stall_mode(1)
+    rig.control.set_homing_stall_mode(2)
+    assert rig.clients["x"].writes() == rig.clients["y"].writes() == []
+    assert [mode for mode, _x, _y in rig.stall_calls] == [1, 2]
+    rig.session_axes = ("X", "Y", "Z")
+    rig.control.set_homing_stall_mode(1)
+    rig.control.set_homing_stall_mode(2)
+    assert rig.spd_writes("x") == [0.032, 0.05]
 
 
 def test_homing_writes_pass_the_homing_and_print_blockers(rig):

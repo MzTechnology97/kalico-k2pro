@@ -753,6 +753,10 @@ class PrinterHoming:
     def is_homing_session_aborted(self):
         return self._session_aborted
 
+    def get_session_axes(self):
+        """Axes the current G28 session homes, e.g. ("X", "Y", "Z")."""
+        return tuple(self._session_axes)
+
     def is_homing_abort_in_progress(self):
         return self._abort_in_progress or self._abort_cleanup_pending
 

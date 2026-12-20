@@ -194,8 +194,8 @@ y_homing_spd_kp: 0.032
 ```
 
 - `<axis>_homing_spd_kp` (X and Y, 0.015 … 0.06) is off when absent; without it start-up and homing are unchanged. It needs the start-up override of the same parameter on that axis, or Kalico does not start: if Kalico stops with the soft value in a motor, the next start writes the override over it.
-- Every G28 session (`G28`, `G28 X Y`, also inside `START_PRINT`) writes the soft values to RAM before it puts the X/Y motors in homing stall mode, and writes back the values RAM held before, after it puts the stall mode back. That is the value from `MOTOR_PARAM_SET` if one was set, else the start-up value. The same happens when the homing fails or aborts.
-- These two writes keep the homed state: a re-initialisation at rest moved the encoders 0.0001 mm (2026-12-20). A G28 Z inside the session homes with the soft values too.
+- Every G28 session that homes X or Y (`G28`, `G28 X Y`, also inside `START_PRINT`) writes the soft values to RAM before it puts the X/Y motors in homing stall mode, and writes back the values RAM held before, after it puts the stall mode back. That is the value from `MOTOR_PARAM_SET` if one was set, else the start-up value. The same happens when the homing fails or aborts.
+- These two writes keep the homed state: a re-initialisation at rest moved the encoders 0.0001 mm (2026-12-20). A session that homes Z only, as when `START_PRINT` homes Z with X and Y already homed, writes nothing to the X/Y motors; in a full `G28` the Z homing runs with the soft values.
 - If the soft values cannot be written, the homing is refused and what was written is put back. If the values cannot be put back (a motor fault, no answer), X and Y lose their homed state, the console shows an error, and `motor_control.params.homing_gains` keeps the values to restore: the next G28 retries.
 - With the option on an axis, `MOTOR_PARAM_SET` accepts `spd_kp` up to 0.08 on that axis.
 - Cost: each of the two steps waits for the queued moves to end, then 0.5 s, then a read, a write, an apply and a read-back per motor, and one protection query. That adds about 1 to 2 s per G28 session; not timed on a printer yet.

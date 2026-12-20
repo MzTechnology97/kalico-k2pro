@@ -5941,9 +5941,11 @@ class MotorControl(MotorParamApiMixin, MotorControlDebugSurfaceMixin):
         # Every managed G28 session starts with stall mode 1 and ends with 2,
         # on success and on abort. The soft homing gains go in before the
         # stall mode and come out after it, so no gain write lands between
-        # the two.
+        # the two. A session that homes Z only (START_PRINT, X/Y parked)
+        # leaves the X/Y drives alone; restore then has nothing saved.
         mode = int(mode)
-        if mode == 1:
+        if mode == 1 and {"X", "Y"} & set(self.printer.lookup_object(
+                "homing").get_session_axes()):
             self.homing_gains_apply()
         try:
             return self.axes.set_homing_stall_mode(mode, timeout=timeout)
