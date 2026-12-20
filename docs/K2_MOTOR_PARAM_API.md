@@ -409,10 +409,11 @@ The parameter table comes from a static analysis of the firmware image. Where it
 - X, Y and E report parameter version 587; every id of the table answered on RAM and flash, no read error;
 - `MOTOR_PARAM_DUMP SAVE=1` and its backup file, first through the read-only `motor_map.json` path, then with the 081 table: 77 parameters per axis, no read error, 1.5 s for three axes, no writable parameter different from its boot value;
 - telemetry on X, Y and E at the rates above, no error, the RS-485 link stayed `ok`;
-- telemetry during X/Y moves after `G28 X Y`: the controller signals follow the motion; one request in 5640 waited 0.5 s.
+- telemetry during X/Y moves after `G28 X Y`: the controller signals follow the motion; one request in 5640 waited 0.5 s;
+- one RAM write on X with the value it already had (`zazen_trigger_time_s` 1.0), the toolhead at rest at X150 Y150: verified read-back, backup file, no fault on any axis, 0.93 s for the command, `homed_axes` cleared. The encoders moved 0.0001 mm on X and nothing on Y, and the next `G28 X Y` triggered the endstops where they triggered before the write. With the motor at rest the re-initialisation does not move it; the re-home stays because a motor under load or in motion was not tested.
 
 **Not tested on hardware:**
 
-- a RAM write end to end on 081: that the value reads back, that the motor holds afterwards, that no fault follows;
-- the position shift after a write, which decides whether re-homing is really needed;
+- a write that changes a value, and `MOTOR_PARAM_RESTORE` after it;
+- a write on Y, and on both axes at once;
 - telemetry with the CFS busy.
