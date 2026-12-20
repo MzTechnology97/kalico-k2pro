@@ -2,7 +2,7 @@
 
 `motor_control` gives bounded access to the parameters of the closed-loop MOT2 motor controllers (X, Y and E) and to the values they report, for tuning tools and for a look from the console or from Moonraker.
 
-**Status of this document:** the API below is implemented and covered by unit tests with fake motors. Nothing in it has run on a printer yet. The last section lists what is implemented, what is not, and what waits for a hardware test.
+**Status of this document:** the API below is implemented and covered by unit tests with fake motors. The read side (dump and telemetry) ran on the reference K2 Pro on 2026-12-20; no write has been made on a printer yet. The last section lists what is implemented, what is not, and what waits for a hardware test.
 
 ## Rules
 
@@ -18,22 +18,27 @@ Why rule 7: a RAM write is followed by the apply command, which switches the pow
 
 ## Firmware and parameter tables
 
-`motor_map.json` in Kalico lists 227 parameter ids. That is K2 Plus data. The K2 Pro firmware `mot2_002_071` has 78 ids.
+`motor_map.json` in Kalico lists 227 parameter ids. That is K2 Plus data. The K2 Pro firmware `mot2_002_071` has 78 ids, and `mot2_002_081` the same less id 204.
 
 The table is chosen by what each motor reports: its parameter version (id 0, `flash_param_version`) is read from RAM on the first command that needs it. Nothing is read at start-up for this.
 
 | Parameter version | Firmware | Table | Writes |
 | --- | --- | --- | --- |
-| 583 | `mot2_002_071` (K2 Pro X, Y, E) | the 78 parameters below | X and Y, allow-list |
-| anything else (518 in `motor_map.json`, 587 for `mot2_002_081`) | not known to this API | the ids and names of `motor_map.json` | none: `unsupported_firmware` |
+| 583 | `mot2_002_071` | the 78 parameters below | X and Y, allow-list |
+| 587 | `mot2_002_081` (the X, Y and E motors of the reference K2 Pro, read 2026-12-20) | the same, without id 204 | X and Y, allow-list |
+| anything else (518 in `motor_map.json`) | not known to this API | the ids and names of `motor_map.json` | none: `unsupported_firmware` |
+
+The 081 table is the 071 one: the two parameter registries, extracted from the firmware images, have the same ids, types and sizes apart from id 204, and the reference printer's motors answer exactly those ids with values that fit their names. What 081 does on a write was not analysed apart from 071, so the first write on a printer is the test (see the last section).
 
 So a K2 Plus keeps what it had: the same ids, readable under their `motor_map.json` names, and no write through this API. The start-up overrides of `[motor_control]` and the commands that existed before are unchanged on every printer.
 
-### Parameters of `mot2_002_071`
+### Parameters of `mot2_002_071` and `mot2_002_081`
+
+Id 204 (`com_char_cmd_support`) exists in 071 only.
 
 Names are the firmware's own, with `.` written as `_`. `PARAM=` also accepts the id, the `motor_map.json` key and the `[motor_control]` option name (`x_controller_pos_loop_pid_param_kp`).
 
-The defaults are what the firmware loads when its flash is not valid: one set in the X/Y image and one in the E image. They are not what a given motor stores. The stored value is the `flash` column of `MOTOR_PARAM_DUMP`, and that has not been read on a printer yet. On the reference K2 Pro, `[motor_control]` overrides 15 of them at every start (`config/k2/macros/motor_control.cfg`): `pos_kp` 300, `spd_kp` 0.032, `spd_ki` 5.5, `cur_kp` 2.5, `cur_ki` 200, `leso_b0k` 1, `leso_z3k` 0, `leso_wp` 4000, `leso_ws` 4000, `leso_wd` 400, `iaib_filter_en` 1, `iaib_filter_fc` 8000, tracking error 0.3 rad for 0.1 s, `step_subdivision` 32, the same on X and Y.
+The defaults are what the firmware loads when its flash is not valid: one set in the X/Y image and one in the E image. They are not what a given motor stores; that is the `flash` column of `MOTOR_PARAM_DUMP`. On the reference K2 Pro (2026-12-20) the flash of X, Y and E holds exactly these defaults, apart from the calibration (ids 9, 25) and the values the firmware derives (117, 125). So the tuned values below exist only in RAM, written by Kalico at every start. On the reference K2 Pro, `[motor_control]` overrides 15 of them at every start (`config/k2/macros/motor_control.cfg`): `pos_kp` 300, `spd_kp` 0.032, `spd_ki` 5.5, `cur_kp` 2.5, `cur_ki` 200, `leso_b0k` 1, `leso_z3k` 0, `leso_wp` 4000, `leso_ws` 4000, `leso_wd` 400, `iaib_filter_en` 1, `iaib_filter_fc` 8000, tracking error 0.3 rad for 0.1 s, `step_subdivision` 32, the same on X and Y.
 
 The bounds are host-side, for X and Y, narrow around the values in use. They are not limits of the firmware.
 
@@ -145,7 +150,7 @@ Reads one parameter from RAM (`06/02`) and from flash (`07/06`) and prints both,
 
 Reads every parameter of the axes into the status cache and prints them. `FLASH=0` skips the flash read. `SAVE=1` also writes a backup file and prints its path.
 
-- 78 parameters, two reads each, on the K2 Pro: 156 requests per axis.
+- 77 or 78 parameters, two reads each: about 156 requests per axis. On the reference printer a dump of X, Y and E with the 227 `motor_map.json` ids (1362 requests) took 7.8 s.
 - Refused while printing or paused (`busy`): it holds the G-code queue for the time of those requests.
 - An axis that fails three reads in a row stops the dump with `read_failed`.
 
@@ -212,7 +217,7 @@ One value per request (function `0x08`). The answer is four raw bytes.
 | `mcu_temperature` | 17 | float | °C |
 | `supply_voltage` | 18 | float | V |
 
-Indices 11 to 13 are not analysed and 19 and above return the previous answer, so they are never requested. Only index 17 has been read on a printer so far (Kalico polls it for the temperature sensors). The others come from the analysis of the firmware.
+Indices 11 to 13 are not analysed and 19 and above return the previous answer, so they are never requested. The indices come from the analysis of 071. On the reference printer (081, 2026-12-20, motors at rest with the steppers off) 17 and 18 gave plausible, changing values (54-56 °C, 24.4 V). `iq_fdb` and `spd_fdb` returned one constant value per axis for 5 s, which fits a motor at rest but does not prove they follow the motor: check them during a move before relying on them.
 
 ### Rate
 
@@ -222,14 +227,22 @@ What is measured on the reference printer:
 
 | Path | Round trip | Source |
 | --- | --- | --- |
-| RS-485 (X, Y), all bus traffic | median 1.9 ms, 99th percentile 3.4 ms | USB bridge benchmark in the K2-OpenHost documentation |
-| Nozzle tunnel (E) | average 4.7 ms, 3.0 to 13.4 ms over 781 exchanges | `motor_control.nozzle_transport`, 2026-12-19 |
+| GET on X, Y (RS-485) | median 1.55 ms, 99th percentile 4.6-5.0 ms, max 17 ms | `MOTOR_TELEMETRY_START ... RATE=1000`, 5 s, 2026-12-20 |
+| GET on E (nozzle tunnel) | median 4.0 ms, 99th percentile 8.9 ms, max 16 ms | same |
 
-What is not measured: the rate of this command on X and Y. From the round trip, a few hundred samples per second in total look possible on X/Y and about 200 on E, but the first hardware run has to say.
+Rates reached with `RATE=1000`, four signals, printer idle, no errors, the RS-485 link stayed `ok`:
+
+| `AXIS` | samples per second in total |
+| --- | --- |
+| X | 577 |
+| X and Y | 593 |
+| E | 219 |
+
+Ask for 500 at most on X/Y and 200 on E; more only queues.
 
 Limits that follow from polling:
 
-- The total is shared. Four signals on two axes at 200 requests per second are 25 samples per second each.
+- The total is shared. Four signals on two axes at 500 requests per second are about 60 samples per second each.
 - Two signals are never read at the same instant, so `pos_ref - pos_fdb` is not the tracking error while the axis moves. Polling suits steady quantities: `iq` at constant acceleration or speed, speed ripple, supply voltage, temperature, and statistics before and after a change.
 - The firmware has no streaming.
 - The CFS shares the RS-485 bus. Sampling runs outside prints only, and its requests queue with the CFS traffic.
@@ -360,7 +373,8 @@ motor.telemetry.get_status()       # rate_hz, rtt_ms, ...
 The parameter table comes from a static analysis of the firmware image. Where it and Kalico disagree, this is what the code does today:
 
 - Kalico does not read or log the motor firmware version, and does not use the version command (`0x0F`). The table is chosen by parameter id 0 instead.
-- `motor_map.json` has the K2 Plus ids. It lacks id 227 (`protect_continuous_overcurrent_clear_time_s`), which exists in `mot2_002_071`. Id 227 is read through this API and is not writable.
+- The analysis assumed the printer runs 071 (parameter version 583, read in October 2026). On 2026-12-20 all three motors reported 587, the 081 layout. When they changed is not known.
+- `motor_map.json` has the K2 Plus ids. It lacks id 227 (`protect_continuous_overcurrent_clear_time_s`), which exists in 071 and 081. Id 227 is read through this API and is not writable.
 - The analysis proposes 0.05 s as the lower bound of the tracking error time. The firmware default is 0.01 s, so the bound is 0.01 s: a motor on its default must stay restorable.
 - The start-up overrides of `[motor_control]` are written without bounds, as before. This change does not touch them.
 - `MOTOR_FLASH_PARAM` and `MOTOR_READ_PARAM`, the older debug commands, are unchanged. `MOTOR_FLASH_PARAM` writes any parameter of `motor_map.json` without bounds and writes the flash with `COMMIT=1`. They are not part of this API; tuning tools must not use them.
@@ -369,7 +383,7 @@ The parameter table comes from a static analysis of the firmware image. Where it
 
 **Implemented, unit-tested with fake motors:**
 
-- the `mot2_002_071` table and its selection by parameter version; the read-only fallback to `motor_map.json`;
+- the `mot2_002_071` and `mot2_002_081` tables and their selection by parameter version; the read-only fallback to `motor_map.json`;
 - `MOTOR_PARAM_GET`, `MOTOR_PARAM_DUMP`, `MOTOR_PARAM_SET`, `MOTOR_PARAM_RESTORE`;
 - the allow-list, the levels and the bounds, also for restore;
 - the refusals of rule 5, the wait for standstill, the backup before the first write;
@@ -379,20 +393,27 @@ The parameter table comes from a static analysis of the firmware image. Where it
 
 **Not implemented:**
 
-- writes to E, and writes on any firmware other than `mot2_002_071`;
+- writes to E, and writes on any firmware other than 071 and 081;
 - flash writes, factory reset, protection sub-commands (on purpose);
 - restoring from a backup file;
 - a real current limit below field-weakening speed (a firmware constant);
 - streaming, or two signals sampled at the same instant (the firmware has neither);
 - GET indices 11 to 13;
-- a table for `mot2_002_081` (parameter version 587).
+- anything specific to 081 (its new diagnostic data).
 
-**Not tested on hardware (everything that talks to a motor):**
+**Tested on the reference K2 Pro, 2026-12-20 (read only, printer idle, nothing moved):**
 
-- that X, Y and E report parameter version 583;
-- that all 78 ids answer on RAM and on flash, and how long a dump takes;
-- the values stored in each motor's flash;
-- a RAM write end to end: that the value reads back, that the motor holds afterwards, that no fault follows;
+- start-up with this code: overrides verified, no write needed, motors ready;
+- X, Y and E report parameter version 587; every id of the table answered on RAM and flash, no read error;
+- `MOTOR_PARAM_DUMP SAVE=1` and its backup file;
+- telemetry on X, Y and E at the rates above, no error, the RS-485 link stayed `ok`.
+
+That run used the code before the 081 table existed, so it went through the read-only `motor_map.json` path; the 081 table itself is checked against that dump, not run.
+
+**Not tested on hardware:**
+
+- a dump with the 081 table;
+- a RAM write end to end on 081: that the value reads back, that the motor holds afterwards, that no fault follows;
 - the position shift after a write, which decides whether re-homing is really needed;
-- the types and units of the GET signals other than index 17;
-- the real telemetry rate on X/Y and on E, and that sampling does not disturb the CFS or the link watchdog.
+- the GET signals other than 17 and 18 during motion;
+- telemetry during moves, and with the CFS busy.

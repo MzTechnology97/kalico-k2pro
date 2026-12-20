@@ -3160,7 +3160,7 @@ def _m(*args) -> Mot2Param:
 
 
 # Parameters of the mot2_002_071 firmware (parameter version 583; K2 Pro X, Y
-# and E), from the registry the firmware builds at start: id, firmware name
+# and E; 081 below uses them too), from the registry the firmware builds at start: id, firmware name
 # with "." as "_", type, unit, default of the X/Y image, default of the E
 # image (None: not known), then min, max and level for the writable ones.
 # The defaults are what the firmware loads when its flash is invalid, not
@@ -3253,11 +3253,18 @@ MOT2_071_PARAMS = (
     _m(225, "flash_checksum", "uint16_t", "", None, None),
     _m(227, "protect_continuous_overcurrent_clear_time_s", "float", "s", 0.5, 0.5),
 )
+# mot2_002_081 (parameter version 587) registers the same ids with the same
+# types, less 204: compared registry to registry, and the X, Y and E motors
+# of the reference K2 Pro report 587 with these values (2026-12-20 dump).
+# Its write path was not analysed apart from 071.
+MOT2_081_PARAM_VERSION = 587
+MOT2_081_PARAMS = tuple(
+    entry for entry in MOT2_071_PARAMS if entry.param_id != 204)
 # Parameter version an axis reports (id 0) -> (firmware, table). An axis with
-# another version (K2 Plus 518, mot2_002_081 587) keeps the motor_map.json
-# ids, read-only.
+# another version (K2 Plus 518) keeps the motor_map.json ids, read-only.
 MOT2_PARAM_TABLES = {
     MOT2_071_PARAM_VERSION: ("mot2_002_071", MOT2_071_PARAMS),
+    MOT2_081_PARAM_VERSION: ("mot2_002_081", MOT2_081_PARAMS),
 }
 MOT2_VERSION_PARAM = MOT2_071_PARAMS[0]
 

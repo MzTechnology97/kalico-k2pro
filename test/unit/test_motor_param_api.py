@@ -264,6 +264,27 @@ def test_k2_pro_table_is_selected_by_the_reported_version(h):
     assert h.control._param_status(0.0)["axes"]["e"]["writable"] is False
 
 
+def test_081_table_is_the_071_table_without_id_204(tmp_path):
+    h = Harness(tmp_path, version=587)
+    entries = h.control._param_entries("y")
+    assert entries is mc.MOT2_081_PARAMS
+    assert [e.param_id for e in entries] == [
+        e.param_id for e in mc.MOT2_071_PARAMS if e.param_id != 204
+    ]
+    assert h.control._param_status(0.0)["axes"]["y"]["firmware"] == (
+        "mot2_002_081"
+    )
+    with pytest.raises(mc.MotorParamError) as excinfo:
+        h.control._param_lookup("y", "com_char_cmd_support")
+    assert code_of(excinfo) == "unknown_param"
+    h.control.param_set(("y",), "pos_kp", 280)
+    assert h.clients["y"].writes() == [(70, 280.0)]
+    assert set(h.control.param_api_info["tables"]) == {
+        "mot2_002_071",
+        "mot2_002_081",
+    }
+
+
 def test_other_firmware_keeps_the_motor_map_and_is_read_only(tmp_path):
     h = Harness(tmp_path, version=518)
     entries = h.control._param_entries("x")
