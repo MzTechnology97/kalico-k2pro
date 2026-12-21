@@ -200,7 +200,7 @@ def test_hot_clean_without_retract(config):
 
 ATC_COMMANDS = (
     "PRTOUCH_AXIS_TWIST_COMPENSATION",
-    "CARTOGRAPHER_AXIS_TWIST_COMPENSATION",
+    "AXIS_TWIST_COMPENSATION_LINE",
 )
 
 
@@ -211,7 +211,7 @@ def atc_lines(lines):
 @pytest.mark.parametrize(
     "mode, command",
     [
-        ("cartographer", "CARTOGRAPHER_AXIS_TWIST_COMPENSATION"),
+        ("cartographer", "AXIS_TWIST_COMPENSATION_LINE"),
         ("mixed", "PRTOUCH_AXIS_TWIST_COMPENSATION"),
     ],
 )

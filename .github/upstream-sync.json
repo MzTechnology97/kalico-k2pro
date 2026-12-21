@@ -39,9 +39,10 @@
       "pr": 111
     },
     "991e1823e983a31d26b9264d2b6305fd64e3a09a": {
-      "decision": "skipped",
-      "note": "for now: mesh-based twist changes the START_PRINT axis-twist flow (PRTOUCH_AXIS_TWIST_COMPENSATION via the Cartographer line calibration); reverted in the sync B merge, to port with Cartographer >= 1.11 native mesh",
-      "date": "2026-12-18"
+      "decision": "ported",
+      "note": "mesh-based twist maps taken as they are; axis_twist_line.py keeps the START_PRINT line calibration (AXIS_TWIST_COMPENSATION_LINE, PRTOUCH_AXIS_TWIST_COMPENSATION) on top of them",
+      "date": "2026-12-19",
+      "pr": 120
     }
   }
 }
