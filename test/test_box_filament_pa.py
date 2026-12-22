@@ -40,12 +40,23 @@ class FakeStepper:
     def __init__(self, pressure_advance=0.038, smooth_time=0.038):
         self.pressure_advance = pressure_advance
         self.pressure_advance_smooth_time = smooth_time
+        self.pressure_advance_flow_exponent = 0.0
+        self.pressure_advance_min_flow = 1.0
+        self.pressure_advance_max_flow = 50.0
         self.calls = []
 
-    def _set_pressure_advance(self, pressure_advance, smooth_time):
-        self.calls.append((pressure_advance, smooth_time))
+    def _set_pressure_advance(self, pressure_advance, smooth_time,
+                              flow_exponent=0.0, min_flow=None, max_flow=None):
+        if flow_exponent:
+            self.calls.append((pressure_advance, smooth_time, flow_exponent,
+                               min_flow, max_flow))
+            self.pressure_advance_min_flow = min_flow
+            self.pressure_advance_max_flow = max_flow
+        else:
+            self.calls.append((pressure_advance, smooth_time))
         self.pressure_advance = pressure_advance
         self.pressure_advance_smooth_time = smooth_time
+        self.pressure_advance_flow_exponent = flow_exponent
 
 
 class FakeChangeEngine:
@@ -76,15 +87,41 @@ def make_box(tmp_path, stepper=None):
     box._param = lambda gcmd, name: gcmd.params.get(name)
     box._normal_color = lambda value: value
     box._apply_new_filament = lambda filament: None
-    box.gcode = object()
+    box.gcode = FakeGcode()
+    box.pa_prompt_declined = set()
+    box.pa_print_notes = set()
     box.stepper = stepper or FakeStepper()
+    box.heater = FakeHeater()
     toolhead = types.SimpleNamespace(
         get_extruder=lambda: types.SimpleNamespace(
-            extruder_stepper=box.stepper))
+            extruder_stepper=box.stepper, get_heater=lambda: box.heater))
+    box.objects = {"toolhead": toolhead}
     box.printer = types.SimpleNamespace(
-        lookup_object=lambda name, default=None: (
-            toolhead if name == "toolhead" else default))
+        lookup_object=lambda name, default=None: box.objects.get(
+            name, default))
     return box
+
+
+class FakeGcode:
+    def __init__(self):
+        self.raw = []
+        self.scripts = []
+        self.on_script = None
+
+    def respond_raw(self, msg):
+        self.raw.append(msg)
+
+    def run_script_from_command(self, script):
+        self.scripts.append(script)
+        if self.on_script:
+            self.on_script(script)
+
+
+class FakeHeater:
+    target = 0.0
+
+    def get_status(self, eventtime):
+        return {"target": self.target}
 
 
 def assign(box, slot, filament_id, **profile):
@@ -342,3 +379,171 @@ def test_slot_pa_set_saves_in_the_profile(tmp_path):
         box.cmd_slot_pa_set(FakeGcmd({"SLOT": 0}))
     with pytest.raises(BoxError, match="no filament profile"):
         box.cmd_slot_pa_set(FakeGcmd({"SLOT": 3, "PRESSURE_ADVANCE": 0.04}))
+
+
+# --- adaptive pressure advance per filament (experimental) ---------------------
+
+CURVE = {"advance": 0.36, "flow_exponent": 0.76, "min_flow": 10.0}
+
+
+def test_adaptive_fields_are_saved_validated_and_absent_by_default(tmp_path):
+    box = make_box(tmp_path)
+    box.store.set_filament("90002", dict(PETG_CF, adaptive_pa=True,
+                                         pa_curve=CURVE))
+    box.store.set_filament("90004", dict(PETG_CF, id="90004"))
+    reloaded = BoxStore(box.store.path, box.store.library_path)
+    saved = reloaded.filament("90002")
+    assert saved["adaptive_pa"] is True and saved["pa_curve"] == CURVE
+    # a filament that does not use it is written as before
+    plain = reloaded.filament("90004")
+    assert "adaptive_pa" not in plain and "pa_curve" not in plain
+    text = pathlib.Path(box.store.library_path).read_text()
+    assert text.count("pa_curve") == 1 and text.count("adaptive_pa") == 1
+    for bad in ({"advance": 0.3, "flow_exponent": 1.0, "min_flow": 10},
+                {"advance": 0.3, "flow_exponent": 0.7},
+                {"advance": 0.3, "flow_exponent": 0.7, "min_flow": 10,
+                 "max_flow": 15}):
+        with pytest.raises(BoxError, match="pa_curve"):
+            box.store.set_filament("90005", dict(PETG_CF, pa_curve=bad))
+    assert BoxStore._clean_pa_curve(dict(CURVE, max_flow="25"))["max_flow"] == 25.0
+
+
+def test_filament_set_adaptive_pa_and_pa_curve(tmp_path):
+    box = make_box(tmp_path)
+    base = {"ID": "90002", "MATERIAL": "PETG-CF"}
+    box.cmd_filament_set(FakeGcmd(dict(base, ADAPTIVE_PA=1,
+                                       PA_CURVE="0.36, 0.76, 10")))
+    saved = box.store.filament("90002")
+    assert saved["adaptive_pa"] and saved["pa_curve"] == CURVE
+    box.cmd_filament_set(FakeGcmd(dict(base, NAME="x")))  # absent keeps
+    assert box.store.filament("90002")["pa_curve"] == CURVE
+    box.cmd_filament_set(FakeGcmd(dict(base, PA_CURVE="")))  # empty clears
+    assert "pa_curve" not in box.store.filament("90002")
+    with pytest.raises(BoxError, match="PA_CURVE"):
+        box.cmd_filament_set(FakeGcmd(dict(base, PA_CURVE="0.36,0.76")))
+    box.cmd_filament_set(FakeGcmd(dict(base, ADAPTIVE_PA=0)))
+    assert "adaptive_pa" not in box.store.filament("90002")
+
+
+def test_curve_is_applied_on_load_only_when_enabled(tmp_path):
+    box = make_box(tmp_path)
+    box.store.set_filament("90002", dict(PETG_CF, pressure_advance=0.048,
+                                         pa_curve=CURVE))
+    box.store.set_filament("90004", dict(PETG_CF, id="90004",
+                                         pressure_advance=0.04))
+    assign(box, 0, "90002")
+    assign(box, 1, "90004")
+
+    box.activate_spool(0)  # default off: the stored curve is not used
+    assert box.stepper.calls == [(0.048, 0.038)]
+
+    box.store.set_filament("90002", dict(box.store.filament("90002"),
+                                         adaptive_pa=True))
+    # the file's own PA does not stop a curve the profile asks for
+    box.change_engine.metadata = {"pressure_advance_enabled": True}
+    box.activate_spool(0)
+    assert box.stepper.calls[-1] == (0.36, 0.038, 0.76, 10.0, 50.0)
+    assert "Adaptive pressure advance" in box.messages[-1]
+    box.activate_spool(0)
+    assert len(box.stepper.calls) == 2  # unchanged: no call
+
+    box.change_engine.metadata = None
+    box.activate_spool(1)  # a filament without it goes back to one value
+    assert box.stepper.calls[-1] == (0.04, 0.038)
+    assert box.stepper.pressure_advance_flow_exponent == 0.0
+
+
+def test_single_value_replaces_a_curve_even_when_equal(tmp_path):
+    box = make_box(tmp_path)
+    box.store.set_filament("90004", dict(PETG_CF, id="90004",
+                                         pressure_advance=0.36))
+    assign(box, 1, "90004")
+    box.stepper._set_pressure_advance(0.36, 0.038, 0.76, 10.0, 50.0)
+    box.activate_spool(1)
+    assert box.stepper.calls[-1] == (0.36, 0.038)
+
+
+def test_refused_curve_falls_back_to_the_single_value(tmp_path):
+    box = make_box(tmp_path)
+    box.store.set_filament("90002", dict(PETG_CF, pressure_advance=0.048,
+                                         adaptive_pa=True, pa_curve=CURVE))
+    assign(box, 0, "90002")
+    original = box.stepper._set_pressure_advance
+
+    def refuse(pa, smooth, flow_exponent=0.0, **kwargs):
+        if flow_exponent:
+            raise RuntimeError("MIN_FLOW is too small")
+        original(pa, smooth)
+    box.stepper._set_pressure_advance = refuse
+    box.activate_spool(0)
+    assert box.stepper.calls == [(0.048, 0.038)]
+    assert any("refused" in m for m in box.messages)
+
+
+def test_missing_curve_prompts_when_idle_and_only_notes_in_a_print(tmp_path):
+    box = make_box(tmp_path)
+    box.store.set_filament("90002", dict(PETG_CF, pressure_advance=0.048,
+                                         adaptive_pa=True))
+    assign(box, 0, "90002")
+    stats = types.SimpleNamespace(state="printing")
+    box.objects["print_stats"] = stats
+    box.objects["pa_tester"] = object()
+
+    box.activate_spool(0)
+    assert box.gcode.raw == []  # no prompt in a print
+    notes = [m for m in box.messages if "this print uses a single value" in m]
+    assert len(notes) == 1
+    assert box.stepper.calls == [(0.048, 0.038)]
+    box.activate_spool(0)  # the next change in the same print: told once
+    assert [m for m in box.messages
+            if "this print uses a single value" in m] == notes
+
+    stats.state = "standby"
+    box.activate_spool(0)
+    assert box.gcode.raw[0].startswith("// action:prompt_begin")
+    assert "// action:prompt_footer_button Calibrate|_BOX_PA_CALIBRATE SLOT=0|primary" in box.gcode.raw
+    assert box.gcode.raw[-1] == "// action:prompt_show"
+
+    box.gcode.raw = []
+    box.cmd_pa_calibrate(FakeGcmd({"SLOT": 0, "CANCEL": 1}))
+    assert box.gcode.raw == ["// action:prompt_end"]
+    box.gcode.raw = []
+    box.activate_spool(0)  # put off: not asked again until restart
+    assert box.gcode.raw == []
+
+
+def test_calibration_runs_at_the_wastebin_and_saves_the_curve(tmp_path):
+    box = make_box(tmp_path)
+    box.store.set_filament("90002", dict(PETG_CF, adaptive_pa=True,
+                                         max_flow=15))
+    assign(box, 0, "90002")
+    box.objects["print_stats"] = types.SimpleNamespace(state="standby")
+    tester = types.SimpleNamespace(last_pressure_advance_curve=None)
+    box.objects["pa_tester"] = tester
+    box.snapshot = types.SimpleNamespace(loaded_slot=0)
+    box.reactor = types.SimpleNamespace(monotonic=lambda: 0.0)
+    box.heater.target = 0.0
+    moves = []
+    box.move_to_wastebin = lambda: moves.append(list(box.gcode.scripts))
+
+    def run(script):
+        if script.startswith("TEST_PRESSURE_ADVANCE"):
+            tester.last_pressure_advance_curve = dict(
+                CURVE, advance=0.3612345, max_flow=12.0)
+    box.gcode.on_script = run
+    box.cmd_pa_calibrate(FakeGcmd({"SLOT": 0}))
+    assert moves == [[]]  # at the wastebin before heating
+    assert box.gcode.scripts == [
+        "M109 S250", "TEST_PRESSURE_ADVANCE FLOWS=4,8,12", "M104 S0"]
+    saved = box.store.filament("90002")["pa_curve"]
+    assert saved == dict(CURVE, advance=0.361235)  # no MAX_FLOW below 40
+    assert box.stepper.calls[-1] == (0.361235, 0.038, 0.76, 10.0, 50.0)
+
+    tester.last_pressure_advance_curve = None
+    box.gcode.on_script = None
+    with pytest.raises(BoxError, match="no usable curve"):
+        box.cmd_pa_calibrate(FakeGcmd({"SLOT": 0}))
+    assert box.store.filament("90002")["pa_curve"] == saved  # kept
+    box.snapshot.loaded_slot = 1
+    with pytest.raises(BoxError, match="load"):
+        box.cmd_pa_calibrate(FakeGcmd({"SLOT": 0}))

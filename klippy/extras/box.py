@@ -88,6 +88,12 @@ DEFAULT_MAX_FLOW = {
     "TPU": 2.0,
 }
 
+# Adaptive pressure advance per filament: flows (mm3/s) of the load-cell test.
+# On the K2 Pro this list repeated within +-0.002; the two-step default did not.
+ADAPTIVE_PA_FLOWS = (4, 8, 12, 16, 20)
+# extruder.PA_CURVE_DEFAULT_MAX_FLOW, for a curve saved without max_flow
+ADAPTIVE_PA_DEFAULT_MAX_FLOW = 50.0
+
 
 # set_material(): leave a field as it is
 _KEEP = object()
@@ -475,6 +481,36 @@ class BoxStore:
         return round(value, 2)
 
     @staticmethod
+    def _clean_pa_curve(value):
+        """Adaptive PA curve as SET_PRESSURE_ADVANCE takes it, or None.
+
+        {"advance", "flow_exponent", "min_flow"[, "max_flow"]}: pressure
+        advance = advance * flow^-flow_exponent, flows in mm3/s.
+        """
+        if not isinstance(value, dict):
+            return None
+        try:
+            curve = {
+                "advance": round(float(value["advance"]), 6),
+                "flow_exponent": round(float(value["flow_exponent"]), 4),
+                "min_flow": round(float(value["min_flow"]), 4),
+            }
+            max_flow = value.get("max_flow")
+            max_flow = None if max_flow in (None, "") else float(max_flow)
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not (0.0 < curve["advance"] <= 10.0
+                and 0.0 < curve["flow_exponent"] < 1.0
+                and 0.0 < curve["min_flow"] <= 100.0):
+            return None
+        if max_flow is not None:
+            # the extruder needs MAX_FLOW of at least twice MIN_FLOW
+            if not 2.0 * curve["min_flow"] <= max_flow <= 500.0:
+                return None
+            curve["max_flow"] = round(max_flow, 2)
+        return curve
+
+    @staticmethod
     def _clean_nominal_length(value):
         return clean_nominal_length(value)
 
@@ -566,6 +602,14 @@ class BoxStore:
                 raise BoxError("Invalid Spoolman ID for filament %s" % filament_id)
             if spoolman_id < 0:
                 spoolman_id = None
+        pa_curve = value.get("pa_curve")
+        if pa_curve in (None, "", {}):
+            pa_curve = None
+        else:
+            pa_curve = BoxStore._clean_pa_curve(pa_curve)
+            if pa_curve is None:
+                raise BoxError(
+                    "Invalid pa_curve for filament %s" % filament_id)
         codes = []
         for raw_code in (
                 list(value.get("rfid_codes") or [])
@@ -578,7 +622,7 @@ class BoxStore:
             alias = str(raw_alias or "").strip().upper()
             if alias and alias != filament_id and alias not in aliases:
                 aliases.append(alias)
-        return filament_id, {
+        entry = {
             "id": filament_id,
             "material": material,
             "color": color,
@@ -600,6 +644,13 @@ class BoxStore:
                 if str(value.get("source", "")).strip().lower()
                 in FILAMENT_SOURCES else "user"),
         }
+        # Adaptive PA (experimental, off by default): kept only when set, so
+        # libraries that do not use it are written as before.
+        if value.get("adaptive_pa") in (True, 1, "1", "true", "True"):
+            entry["adaptive_pa"] = True
+        if pa_curve is not None:
+            entry["pa_curve"] = pa_curve
+        return filament_id, entry
 
     @staticmethod
     def _rfid_mappings(values):
@@ -1247,6 +1298,9 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
         self.apply_pressure_advance = config.getboolean(
             "apply_pressure_advance", True)
         self.default_pressure_advance = None
+        # filaments whose adaptive PA calibration the user put off, until restart
+        self.pa_prompt_declined = set()
+        self.pa_print_notes = set()  # (print start, filament) already told
         self.auto_seed_material_database = config.getboolean(
             "auto_seed_material_database", True)
         # CFS slots in Moonraker's lane_data namespace for OrcaSlicer "Sync".
@@ -1474,6 +1528,9 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
             ("_BOX_MATERIAL_SET", self.cmd_material_set, "Save material metadata"),
             ("_BOX_SLOT_PA_SET", self.cmd_slot_pa_set,
              "Save a pressure advance in the slot's filament profile"),
+            ("_BOX_PA_CALIBRATE", self.cmd_pa_calibrate,
+             "Measure the adaptive pressure advance curve of the loaded"
+             " slot's filament over the wastebin and save it"),
             ("_BOX_FILAMENT_SET", self.cmd_filament_set, "Save a reusable filament profile"),
             ("_BOX_FILAMENT_DELETE", self.cmd_filament_delete, "Delete a reusable filament profile"),
             ("_BOX_FILAMENT_ORCA_ID", self.cmd_filament_orca_id,
@@ -2334,6 +2391,14 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
         stepper = self._extruder_stepper()
         if stepper is None:
             return
+        # Adaptive PA enabled in the filament's profile wins over the file:
+        # with a curve active the extruder ignores the slicer's ADVANCE= line.
+        entry = self._adaptive_pa_filament(slot)
+        if entry is not None:
+            if entry.get("pa_curve") is None:
+                self._offer_pa_calibration(slot, entry)
+            elif self._apply_pa_curve(stepper, slot, entry):
+                return
         metadata = self.change_engine.metadata_filament(slot)
         if metadata and metadata.get("pressure_advance_enabled"):
             # The slicer profile enables pressure advance: the file sets it.
@@ -2345,12 +2410,94 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
             value, source = self.default_pressure_advance, "printer.cfg"
             if value is None:
                 return
-        if abs(stepper.pressure_advance - value) < 1e-9:
+        if (abs(stepper.pressure_advance - value) < 1e-9
+                and not getattr(stepper, "pressure_advance_flow_exponent", 0.)):
             return
         stepper._set_pressure_advance(
             value, stepper.pressure_advance_smooth_time)
         self._info(self.gcode, "Pressure advance %.4f for %s (%s)" % (
             value, self.slot_label(slot), source))
+
+    # --- K2-OpenHost: adaptive pressure advance per filament (experimental) --
+    def _adaptive_pa_filament(self, slot):
+        """The slot's library filament when its profile enables adaptive PA."""
+        filament_id = self.profile(slot).get("filament_id") or ""
+        entry = self.store.filament(filament_id) if filament_id else None
+        return entry if entry and entry.get("adaptive_pa") else None
+
+    def _apply_pa_curve(self, stepper, slot, entry):
+        """Set the filament's PA curve; False if the extruder refuses it."""
+        curve = entry["pa_curve"]
+        min_flow = curve["min_flow"]
+        max_flow = curve.get("max_flow") or max(
+            ADAPTIVE_PA_DEFAULT_MAX_FLOW, 2.0 * min_flow)
+        wanted = (curve["advance"], curve["flow_exponent"], min_flow, max_flow)
+        if wanted == (
+                stepper.pressure_advance,
+                getattr(stepper, "pressure_advance_flow_exponent", 0.),
+                getattr(stepper, "pressure_advance_min_flow", None),
+                getattr(stepper, "pressure_advance_max_flow", None)):
+            return True
+        try:
+            stepper._set_pressure_advance(
+                curve["advance"], stepper.pressure_advance_smooth_time,
+                flow_exponent=curve["flow_exponent"], min_flow=min_flow,
+                max_flow=max_flow)
+        except Exception as exc:
+            self._info(self.gcode,
+                       "Adaptive pressure advance of filament %s refused (%s);"
+                       " using a single value" % (entry["id"], exc))
+            return False
+        self._info(self.gcode,
+                   "Adaptive pressure advance ADVANCE=%g FLOW_EXPONENT=%g "
+                   "MIN_FLOW=%g MAX_FLOW=%g for %s (filament %s)" % (
+                       curve["advance"], curve["flow_exponent"], min_flow,
+                       max_flow, self.slot_label(slot), entry["id"]))
+        return True
+
+    def _print_in_progress(self):
+        stats = self.printer.lookup_object("print_stats", None)
+        return getattr(stats, "state", None) in ("printing", "paused")
+
+    def _offer_pa_calibration(self, slot, entry):
+        """No curve yet: ask while idle; a print keeps the single value."""
+        label = self.slot_label(slot)
+        if self._print_in_progress():
+            # A prompt would block the print; calibrate at an idle load.
+            stats = self.printer.lookup_object("print_stats", None)
+            note = (getattr(stats, "print_start_time", None), entry["id"])
+            if note in self.pa_print_notes:
+                return  # once per filament and print, not at every change
+            self.pa_print_notes = {n for n in self.pa_print_notes
+                                   if n[0] == note[0]} | {note}
+            self._info(self.gcode,
+                       "Filament %s has adaptive pressure advance on but no "
+                       "curve yet: this print uses a single value. Load %s "
+                       "while idle to calibrate, or run _BOX_PA_CALIBRATE "
+                       "SLOT=%d" % (entry["id"], label, slot))
+            return
+        if entry["id"] in self.pa_prompt_declined:
+            return
+        if self.printer.lookup_object("pa_tester", None) is None:
+            self._info(self.gcode,
+                       "Filament %s has adaptive pressure advance on but no "
+                       "curve; calibrating it needs [pa_tester] (see "
+                       "macros/native_mcu.cfg)" % entry["id"])
+            return
+        name = entry.get("name") or entry["id"]
+        for line in (
+                "prompt_begin Adaptive pressure advance",
+                "prompt_text %s in %s has adaptive pressure advance on but "
+                "no calibration yet." % (name, label),
+                "prompt_text Calibrate now? The nozzle moves to the wastebin, "
+                "heats to the filament's print temperature and extrudes "
+                "there while the load cell measures.",
+                "prompt_footer_button Not now|_BOX_PA_CALIBRATE SLOT=%d "
+                "CANCEL=1" % slot,
+                "prompt_footer_button Calibrate|_BOX_PA_CALIBRATE SLOT=%d"
+                "|primary" % slot,
+                "prompt_show"):
+            self.gcode.respond_raw("// action:" + line)
 
     def _learn_max_flow(self, slot):
         """Keep the slicer's maximum flow when the profile has none."""
@@ -2395,6 +2542,78 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
         except BoxError as exc:
             raise gcmd.error("[BOX]: %s" % exc)
         self._info(gcmd, "Pressure advance %.4f saved in %s" % (value, where))
+
+    def cmd_pa_calibrate(self, gcmd):
+        """_BOX_PA_CALIBRATE SLOT=n [CANCEL=1]: load-cell PA curve of the
+        loaded slot's filament, measured over the wastebin and saved in its
+        library profile."""
+        slot = gcmd.get_int(
+            "SLOT", minval=0, maxval=MAX_ADDRESSES * SLOTS_PER_BOX)
+        self.gcode.respond_raw("// action:prompt_end")
+        valid = self.is_valid_slot(slot)
+        entry = self._adaptive_pa_filament(slot) if valid else None
+        label = self.slot_label(slot)
+        if gcmd.get_int("CANCEL", 0, minval=0, maxval=1):
+            if entry is not None:
+                self.pa_prompt_declined.add(entry["id"])
+            self._info(gcmd, "Adaptive pressure advance calibration put off;"
+                       " %s uses a single value" % label)
+            return
+        if entry is None or entry.get("system"):
+            raise gcmd.error(
+                "[BOX]: %s has no custom library filament with adaptive"
+                " pressure advance on (_BOX_FILAMENT_SET ... ADAPTIVE_PA=1)"
+                % label)
+        if self._print_in_progress():
+            raise gcmd.error("[BOX]: not during a print")
+        if self.snapshot.loaded_slot != slot:
+            raise gcmd.error("[BOX]: load %s first" % label)
+        tester = self.printer.lookup_object("pa_tester", None)
+        if tester is None:
+            raise gcmd.error("[BOX]: [pa_tester] is not configured"
+                             " (see macros/native_mcu.cfg)")
+        max_flow = self.slot_filament_settings(slot)["max_flow"]
+        flows = [flow for flow in ADAPTIVE_PA_FLOWS
+                 if max_flow is None or flow <= max_flow]
+        if len(flows) < 3:
+            raise gcmd.error(
+                "[BOX]: max flow %g mm3/s leaves fewer than 3 test flows; run"
+                " TEST_PRESSURE_ADVANCE MAX_FLOW=... by hand and save the"
+                " curve with _BOX_FILAMENT_SET ID=%s PA_CURVE=..."
+                % (max_flow, entry["id"]))
+        temp = self.slot_target_temp(slot)
+        if temp is None:
+            raise gcmd.error("[BOX]: %s has no print temperature" % label)
+        heater = self.printer.lookup_object(
+            "toolhead").get_extruder().get_heater()
+        previous = heater.get_status(self.reactor.monotonic())["target"]
+        self._info(gcmd, "Calibrating adaptive pressure advance of filament"
+                   " %s at %d C over the wastebin" % (entry["id"], temp))
+        self.move_to_wastebin()
+        try:
+            self.gcode.run_script_from_command("M109 S%d" % temp)
+            self.gcode.run_script_from_command(
+                "TEST_PRESSURE_ADVANCE FLOWS=%s"
+                % ",".join(str(flow) for flow in flows))
+        finally:
+            self.gcode.run_script_from_command("M104 S%d" % previous)
+        result = dict(tester.last_pressure_advance_curve or {})
+        # as PATester._build_apply_cmd: MAX_FLOW only above the default range
+        if result.get("max_flow", 0.0) > 40.0:
+            result["max_flow"] *= 1.25
+        else:
+            result.pop("max_flow", None)
+        curve = BoxStore._clean_pa_curve(result)
+        if curve is None:
+            raise gcmd.error("[BOX]: the test fitted no usable curve; nothing"
+                             " saved (see its report above)")
+        try:
+            self.store.set_filament(entry["id"], dict(entry, pa_curve=curve))
+        except BoxError as exc:
+            raise gcmd.error("[BOX]: %s" % exc)
+        self._info(gcmd, "Adaptive pressure advance curve saved in filament %s"
+                   % entry["id"])
+        self._apply_pressure_advance(slot)
 
     def _store_slot_setting(self, slot, field, value):
         """Write field into the slot's custom library filament, else the slot."""
@@ -2900,6 +3119,8 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
             "rfid_codes": codes,
             "aliases": aliases,
             "spoolman_id": (existing or {}).get("spoolman_id"),
+            "adaptive_pa": (existing or {}).get("adaptive_pa", False),
+            "pa_curve": (existing or {}).get("pa_curve"),
             "system": bool((existing or {}).get("system", False)),
             "source": entry.get("source") or (existing or {}).get("source") or "user",
         }
@@ -3019,6 +3240,12 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
         nominal_length_m = self._optional_number(
             gcmd, "NOMINAL_LENGTH_M", existing.get("nominal_length_m"),
             1.0, 10000.0)
+        adaptive_pa = (
+            bool(gcmd.get_int("ADAPTIVE_PA", minval=0, maxval=1))
+            if "ADAPTIVE_PA" in params else existing.get("adaptive_pa", False))
+        pa_curve = existing.get("pa_curve")
+        if "PA_CURVE" in params:
+            pa_curve = self._parse_pa_curve(gcmd)
         rfid_code = str(
             self._param(gcmd, "RFID_CODE")
             if "RFID_CODE" in params
@@ -3040,6 +3267,8 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
             "rfid_codes": rfid_codes,
             "aliases": list(existing.get("aliases") or []),
             "spoolman_id": spoolman,
+            "adaptive_pa": adaptive_pa,
+            "pa_curve": pa_curve,
             "system": False,
             "source": existing.get("source") or "user",
         }
@@ -3052,6 +3281,23 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
         self._apply_new_filament(saved)
         self._refresh_spool_lengths(saved["id"])
         self._info(gcmd, "Saved filament %s (%s)" % (saved["id"], saved["material"]))
+
+    def _parse_pa_curve(self, gcmd):
+        """PA_CURVE=advance,flow_exponent,min_flow[,max_flow]; empty clears."""
+        raw = str(gcmd.get_command_parameters()["PA_CURVE"]).strip()
+        if raw == "" or raw.upper() == "NONE":
+            return None
+        parts = [part.strip() for part in raw.split(",")]
+        curve = None
+        if len(parts) in (3, 4):
+            curve = BoxStore._clean_pa_curve(dict(zip(
+                ("advance", "flow_exponent", "min_flow", "max_flow"), parts)))
+        if curve is None:
+            raise gcmd.error(
+                "[BOX]: PA_CURVE must be advance,flow_exponent,min_flow"
+                "[,max_flow] with advance > 0, 0 < flow_exponent < 1"
+                " and max_flow >= 2 * min_flow")
+        return curve
 
     def _optional_number(self, gcmd, name, current, minval, maxval):
         """A number parameter; absent keeps current, empty or NONE clears it."""
