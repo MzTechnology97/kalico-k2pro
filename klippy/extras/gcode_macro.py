@@ -237,6 +237,10 @@ class TemplateWrapperJinja:
             raise self.gcode.error(msg)
 
     def run_gcode(self, gcmd, context=None):
+        # HomingMove.gcmd is optional (K2 homing, older plugins): probe
+        # activate/deactivate scripts then run without a parent command.
+        if gcmd is None:
+            return self.run_gcode_from_command(context)
         gcmd.run_script(self.render(context))
 
     def run_gcode_from_command(self, context=None):
@@ -268,6 +272,8 @@ class TemplateWrapperPython:
             raise self.gcode.error(msg)
 
     def run_gcode(self, gcmd, context=None):
+        if gcmd is None:
+            return self.run_gcode_from_command(context)
         self._run_gcode(gcmd.run_script, gcmd.get_interrupt_token(), context)
 
     def _run_gcode(self, run_script, interrupt_token, context):
