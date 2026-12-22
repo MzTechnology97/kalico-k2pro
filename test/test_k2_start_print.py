@@ -46,9 +46,13 @@ class MacroError(Exception):
     pass
 
 
-def printer(variables, mode, fan_speed=0.0, saved=None, switch=None):
+def printer(
+    variables, mode, fan_speed=0.0, saved=None, switch=None, flow_exponent=0.0
+):
     config = {"heater_generic chamber_heater": {"max_delta": "10"}}
     status = {
+        "toolhead": {"extruder": "extruder"},
+        "extruder": {"pressure_advance_flow_exponent": flow_exponent},
         "gcode_macro _START_PRINT_VARS": variables,
         "configfile": {"config": config},
         "exclude_object": {"objects": []},
@@ -125,6 +129,22 @@ def test_hot_clean_runs_before_the_probing_clean(config, mode, home):
         assert clean < index(lines, "BED_MESH_CALIBRATE")
     else:
         assert index(lines, "BED_MESH_CALIBRATE") < hot
+
+
+@pytest.mark.parametrize("flow_exponent, reset", [(0.76, True), (0.0, False)])
+def test_leftover_pressure_advance_curve_is_reset(config, flow_exponent, reset):
+    parser, variables = config
+    lines = render(
+        parser,
+        "START_PRINT",
+        printer(variables, "mixed", flow_exponent=flow_exponent),
+        EXTRUDER_TEMP=250,
+        MATERIAL="PETG",
+    )
+    command = "SET_PRESSURE_ADVANCE FLOW_EXPONENT=0"
+    assert (command in lines) is reset
+    if reset:
+        assert lines.index(command) == 0
 
 
 def test_hot_clean_can_be_disabled(config):

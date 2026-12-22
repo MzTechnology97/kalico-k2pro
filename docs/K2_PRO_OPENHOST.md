@@ -748,9 +748,27 @@ Selected by the config: `config/k2/macros/native_mcu.cfg` replaces `macros/prtou
 
 To go back to the stock firmware: flash it back with the helper and include `macros/prtouch.cfg` again.
 
-Not ported: Jacob's adaptive pressure advance (`kin_extruder.c`, `pa_tester`) and his generic MCU/serial changes. Hardware status (K2 Pro, 2026-12-19): flashed at 230400 and printing. Motor startup, `G28`, the E motor tunnel, the CFS, the Cartographer mesh and `SHAPER_CALIBRATE` (no accelerometer drops while the load cell streams) work. `PRTOUCH_HOME` spreads 0.5-2 µm between taps (stock: about 2.5 µm), and the X twist measured with the native load cell matches the stock one within 4 µm. Native z_align and `mcu-kalico restore` are not tested yet.
+Not ported: Jacob's generic MCU/serial changes. Hardware status (K2 Pro, 2026-12-19): flashed at 230400 and printing. Motor startup, `G28`, the E motor tunnel, the CFS, the Cartographer mesh and `SHAPER_CALIBRATE` (no accelerometer drops while the load cell streams) work. `PRTOUCH_HOME` spreads 0.5-2 µm between taps (stock: about 2.5 µm), and the X twist measured with the native load cell matches the stock one within 4 µm. Native z_align and `mcu-kalico restore` are not tested yet.
 
 The z_offset moves when you switch firmware. The native probe finds the real contact point, while the stock prtouch triggered with the nozzle already pressing on the bed, and the old `[prtouch] z_offset` is no longer used. On our K2 Pro, `[load_cell_probe] z_offset: 0.040` (nozzle 0.04 mm lower) gave the same first layer as before with the slicer offsets unchanged. Start from there and check the first layer.
+
+### Adaptive pressure advance (experimental)
+
+Ported from Jacob10383's `native-mcu-beta`, in two parts.
+
+**Measuring with the load cell (`[pa_tester]`).** `TEST_PRESSURE_ADVANCE` extrudes in place, with the nozzle hot and above the bed, stepping between a low flow and one or more higher flows. The nozzle load cell records how the pressure follows each step, and the command reports the pressure advance per flow, the fitted curve as a `SET_PRESSURE_ADVANCE` command, and the same result as an OrcaSlicer adaptive pressure advance model. It applies nothing; `PA_CALIBRATE` runs the same test and applies the result. It needs the Kalico MCU firmware, because only that firmware streams the load cell to the host, and `numpy` in Klipper's Python environment. The section is in `macros/native_mcu.cfg`, commented out.
+
+**Pressure advance that follows the flow.** `SET_PRESSURE_ADVANCE ADVANCE=<k> FLOW_EXPONENT=<n> [MIN_FLOW=<flow>] [MAX_FLOW=<flow>]` sets `pressure_advance = k * flow^-n` instead of one value, applied in the extruder's step generation (`klippy/chelper/kin_extruder.c`). It works with either MCU firmware. `FLOW_EXPONENT=0` goes back to a single value.
+
+With a curve active:
+
+- a `SET_PRESSURE_ADVANCE ADVANCE=...` without `FLOW_EXPONENT`, as OrcaSlicer writes it, is reported and ignored;
+- the CFS still sets a slot's own pressure advance when the slot is loaded (see [Pressure advance and maximum flow per filament](#pressure-advance-and-maximum-flow-per-filament)), and that replaces the curve with the slot's single value. The filament library stores no curve yet.
+- `START_PRINT` switches a curve left over from the previous print back to the single value, so the curve has to be set again after `START_PRINT` (for example in the filament start G-code).
+
+Without `FLOW_EXPONENT` nothing changes in how pressure advance is set. The smoothing of pressure advance is computed differently from before (running sums over the moves in the smoothing window, for speed), for a single value too.
+
+Hardware status: tested on the K2 Pro (December 2026) with SUNLU Matte PETG HS at 245 °C. `TEST_PRESSURE_ADVANCE FLOWS=4,8,12,16,20` measured 0.051-0.058 at 4-8 mm³/s down to 0.034-0.035 at 20 mm³/s, and two runs gave `ADVANCE=0.32`-`0.39 FLOW_EXPONENT=0.73`-`0.79 MIN_FLOW=10`. With several flows the per-flow values repeat within ±0.002; the default two-step test varied more between runs. The same four Voron cubes printed with the curve and with the slicer's single value 0.048 showed no visible difference on corners or walls. The curve matters more on parts whose flow changes a lot within a layer. The `[pa_tester]` flows in Jacob's branch (slow 6, high 30 mm³/s, purge 20 mm) are from a K2 Plus; on the K2 Pro `high_flow: 12` was used.
 
 ## Host fan (CM5)
 
