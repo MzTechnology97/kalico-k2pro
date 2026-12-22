@@ -111,7 +111,7 @@ PRTouch homes Z. The official Cartographer3D plugin adds the Cartographer ([K2-O
 `START_PRINT` cleans the nozzle before any nozzle contact, in every probe setup (PRTouch as the probe, Cartographer alone, PRTouch homing with a Cartographer mesh):
 
 1. `_NOZZLE_HOT_CLEAN` heats the nozzle over the wastebin to the print temperature minus `variable_hot_clean_offset` (10 °C), retracts `variable_hot_clean_retract` (2 mm) and runs `NOZZLE_CLEAN` while residue is soft;
-2. the nozzle cools to the probing temperature (140 °C) over the wastebin with the part fan at full speed, then the fan returns to its previous speed;
+2. the nozzle cools to the probing temperature (140 °C) over the wastebin with the part fan at full speed, then the fan returns to its previous speed. On the way it stops at `variable_final_clean_temp` (175 °C) for one more `NOZZLE_CLEAN`: at 140 °C PETG is still soft and a drop left on the tip smears instead of coming off. `0` skips this stop, and so does a print temperature within 10 °C of it;
 3. a last `NOZZLE_CLEAN` at the probing temperature removes the strings left while cooling.
 
 `variable_hot_clean: 0` keeps only step 3. The hot clean is skipped when the print temperature is within 30 °C of the probing temperature. Nothing scrubs the nozzle on the plate; `variable_prtouch_scrub` stays 0 on the reference machine.

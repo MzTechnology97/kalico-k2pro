@@ -188,18 +188,44 @@ def test_hot_clean_sequence_and_fan_restore(config):
         "TEMPERATURE_WAIT SENSOR=extruder MINIMUM=238.0",
         "G1 E-2.0 F1800",
         "NOZZLE_CLEAN",
-        "M104 S140.0",
+        "M104 S175.0",
         "M106 P0 S255",
+        "TEMPERATURE_WAIT SENSOR=extruder MAXIMUM=177.0",
+        "M104 S140.0",
         "TEMPERATURE_WAIT SENSOR=extruder MAXIMUM=142.0",
         "M106 P0 S102",
     ]
     positions = [lines.index(line) for line in order]
     assert positions == sorted(positions), lines
+    # The second clean runs at 175 C, before cooling to the probing temperature.
+    cleans = [i for i, line in enumerate(lines) if line == "NOZZLE_CLEAN"]
+    assert len(cleans) == 2
+    assert (
+        lines.index("TEMPERATURE_WAIT SENSOR=extruder MAXIMUM=177.0")
+        < cleans[1]
+        < lines.index("M104 S140.0")
+    )
     # The retract is relative and leaves the G-code state as it was.
     assert lines.index("M83") < lines.index("G1 E-2.0 F1800")
     assert lines.index("G1 E-2.0 F1800") < lines.index(
         "RESTORE_GCODE_STATE NAME=_NOZZLE_HOT_CLEAN"
     )
+
+
+@pytest.mark.parametrize("final_clean_temp, temp", [(0, 240), (175, 180)])
+def test_no_final_clean_when_disabled_or_too_close(
+    config, final_clean_temp, temp
+):
+    parser, variables = config
+    variables = dict(variables, final_clean_temp=final_clean_temp)
+    lines = render(
+        parser,
+        "_NOZZLE_HOT_CLEAN",
+        printer(variables, "prtouch"),
+        TEMP=temp,
+        PROBE_TEMP=140,
+    )
+    assert lines.count("NOZZLE_CLEAN") == 1
 
 
 def test_hot_clean_without_retract(config):
