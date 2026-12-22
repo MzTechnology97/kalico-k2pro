@@ -783,6 +783,8 @@ _BOX_FILAMENT_SET ID=90002 MATERIAL=PETG PA_CURVE=0.36,0.76,10  # advance,flow_e
 _BOX_PA_CALIBRATE SLOT=0                                         # measure and save the loaded slot's curve
 ```
 
+Mainsail K2-OpenHost does the same from the filament library: an on/off switch and the curve fields in the profile editor, and **Calibrate adaptive PA…** in a custom profile's menu.
+
 When a slot is loaded and its filament has adaptive pressure advance on:
 
 - **With a curve**, the box sets it (`SET_PRESSURE_ADVANCE ADVANCE=k FLOW_EXPONENT=n MIN_FLOW=q0 MAX_FLOW=q1`, keeping `smooth_time`; `MAX_FLOW` is 50 when the curve has none). This also applies when the print file enables pressure advance for that filament: the extruder ignores the slicer's `ADVANCE=` line while the curve is active. If the extruder refuses the curve, the slot's single value is used and the reason is reported.
