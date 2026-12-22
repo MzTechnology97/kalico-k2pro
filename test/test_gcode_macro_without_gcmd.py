@@ -12,7 +12,8 @@ from klippy.extras import gcode_macro
 
 
 @pytest.mark.parametrize(
-    "wrapper", [gcode_macro.TemplateWrapperJinja, gcode_macro.TemplateWrapperPython]
+    "wrapper",
+    [gcode_macro.TemplateWrapperJinja, gcode_macro.TemplateWrapperPython],
 )
 def test_run_gcode_without_gcmd_uses_the_command_context(wrapper):
     scripts = []
