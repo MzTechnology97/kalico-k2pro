@@ -764,10 +764,11 @@ With a curve active:
 
 - a `SET_PRESSURE_ADVANCE ADVANCE=...` without `FLOW_EXPONENT`, as OrcaSlicer writes it, is reported and ignored;
 - the CFS still sets a slot's own pressure advance when the slot is loaded (see [Pressure advance and maximum flow per filament](#pressure-advance-and-maximum-flow-per-filament)), and that replaces the curve with the slot's single value. The filament library stores no curve yet.
+- `START_PRINT` switches a curve left over from the previous print back to the single value, so the curve has to be set again after `START_PRINT` (for example in the filament start G-code).
 
 Without `FLOW_EXPONENT` nothing changes in how pressure advance is set. The smoothing of pressure advance is computed differently from before (running sums over the moves in the smoothing window, for speed), for a single value too.
 
-Hardware status: not yet tested on the K2 Pro. The `[pa_tester]` flows in Jacob's branch (slow 6, high 30 mm³/s, purge 20 mm) are from a K2 Plus.
+Hardware status: tested on the K2 Pro (December 2026) with SUNLU Matte PETG HS at 245 °C. `TEST_PRESSURE_ADVANCE FLOWS=4,8,12,16,20` measured 0.051-0.058 at 4-8 mm³/s down to 0.034-0.035 at 20 mm³/s, and two runs gave `ADVANCE=0.32`-`0.39 FLOW_EXPONENT=0.73`-`0.79 MIN_FLOW=10`. With several flows the per-flow values repeat within ±0.002; the default two-step test varied more between runs. The same four Voron cubes printed with the curve and with the slicer's single value 0.048 showed no visible difference on corners or walls. The curve matters more on parts whose flow changes a lot within a layer. The `[pa_tester]` flows in Jacob's branch (slow 6, high 30 mm³/s, purge 20 mm) are from a K2 Plus; on the K2 Pro `high_flow: 12` was used.
 
 ## Host fan (CM5)
 
