@@ -39,6 +39,42 @@ def test_heat_wait_happens_over_the_wastebin():
         "heat 250", "HOME_IF_NEEDED AXIS=XY", "wastebin", "wait 250"]
 
 
+
+def test_a_short_prime_still_gets_two_snap_and_clean_cycles():
+    steps = Recorder()
+    engine = make_engine(steps)
+    engine.box = types.SimpleNamespace(
+        flush_clean_snap=lambda fan_after: steps.steps.append("snap"))
+    engine._purge_moves(20.0, 300.0, 0, 0)
+    # The first chunk also refills the 1.2 mm snap retract.
+    assert steps.steps == [
+        "G1 E11.2000 F300.0", "snap", "G1 E10.0000 F300.0", "snap"]
+
+
+def test_heated_unload_cleans_the_nozzle_before_the_heater_goes_off():
+    steps = Recorder()
+    engine = make_engine(steps)
+    live = types.SimpleNamespace(loaded_slot=0, filament_detected=True)
+    engine.box = types.SimpleNamespace(
+        fault_generation=0,
+        read_live_state=lambda: live,
+        is_physical_slot=lambda slot: True,
+        filament_sensor_enabled=lambda: True,
+        disable_filament_sensor=lambda: None,
+        enable_filament_sensor=lambda: None,
+        move_to_wastebin=lambda: steps.steps.append("wastebin"),
+        physical_unload=lambda **_kw: steps.steps.append("unload"),
+        nozzle_clean=lambda: steps.steps.append("clean"),
+    )
+    engine._remember_hotend_filament = lambda slot: None
+    engine._purge_temperature = lambda source, target: 240
+    engine._cutter_ready = lambda: False
+    engine._start_heat_and_wait_at_wastebin = lambda *args: None
+    engine._clear_active_spool = lambda slot: None
+    engine._info = lambda gcmd, msg: None
+    engine.unload(None)
+    assert steps.steps == ["wastebin", "unload", "clean", "M104 S0"]
+
 class GcmdError(Exception):
     pass
 

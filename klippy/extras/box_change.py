@@ -17,6 +17,9 @@ from extras.box_gcode import read_metadata
 
 FILAMENT_AREA = math.pi * (1.75 / 2.0) ** 2
 PURGE_CHUNK_MM = 100.0
+# A load or prime of a few cm still gets a second snap-and-clean: the first
+# wipe leaves the ooze of the following seconds on the tip.
+MIN_PURGE_CLEANS = 2
 EXTERNAL_PULL_MM = 125.0
 EXTERNAL_FEED_MM = 30.0
 RUNOUT_RETRACT_MM = 3.0
@@ -446,6 +449,9 @@ class BoxChangeEngine:
 
             self._check_abort(fault_generation)
             if heater_used:
+                # The cut stub oozes over the wastebin: wipe while still hot.
+                self.box.nozzle_clean()
+                self._check_abort(fault_generation)
                 self.gcode.run_script_from_command("M104 S0")
             success = True
             self._info(
@@ -1195,7 +1201,8 @@ class BoxChangeEngine:
             "fallback %s -> %s" % (self._slot_label(source), self._slot_label(target)))
 
     def _purge_moves(self, distance, feedrate, clog_epoch, fault_generation):
-        chunks = int(math.ceil(distance / PURGE_CHUNK_MM))
+        chunks = max(
+            MIN_PURGE_CLEANS, int(math.ceil(distance / PURGE_CHUNK_MM)))
         for index in range(chunks):
             self._check_abort(fault_generation, clog_epoch)
             amount = distance / chunks
