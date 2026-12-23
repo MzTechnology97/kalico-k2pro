@@ -4497,6 +4497,18 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
         """Rest the nozzle on the pad while it cools, if configured."""
         if not self.clean_pad_park:
             return
+        self._move_to_pad()
+        fan = self.printer.lookup_object("fan", None)
+        if fan is None:
+            return
+        fan.fan.set_speed_from_command(1.0)
+        if self._park_fan_timer is None:
+            self._park_fan_timer = self.reactor.register_timer(
+                self._park_fan_check)
+        self.reactor.update_timer(
+            self._park_fan_timer, self.reactor.monotonic() + PARK_FAN_POLL)
+
+    def _move_to_pad(self):
         save_motion_limits(
             self.printer, self.gcode, "_box_park_limits", include_gcode=True)
         try:
@@ -4510,15 +4522,6 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
         finally:
             restore_motion_limits(
                 self.gcode, "_box_park_limits", include_gcode=True, move=0)
-        fan = self.printer.lookup_object("fan", None)
-        if fan is None:
-            return
-        fan.fan.set_speed_from_command(1.0)
-        if self._park_fan_timer is None:
-            self._park_fan_timer = self.reactor.register_timer(
-                self._park_fan_check)
-        self.reactor.update_timer(
-            self._park_fan_timer, self.reactor.monotonic() + PARK_FAN_POLL)
 
     def _park_fan_check(self, eventtime):
         """Turn the park cooling fan off once the nozzle is cool."""
@@ -4540,6 +4543,24 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
         toolhead.wait_moves()
         self.gcode.run_script_from_command("SAVE_GCODE_STATE NAME=_box_snap_clean")
         try:
+            if self.clean_pad_park:
+                # Wipe while the purge tail is still soft, then cool on the
+                # pad: a tail cooled over the wastebin is too hard for the
+                # wiper and curls up onto the nozzle.
+                self.gcode.run_script_from_command("M83")
+                self.gcode.run_script_from_command(
+                    "G1 E-%.1f F%.0f" % (
+                        SNAP_RETRACT_MM, self.retract_velocity))
+                toolhead.wait_moves()
+                self.nozzle_clean()
+                with self.part_fan_override(
+                        self.snap_fan_speed, restore=fan_after):
+                    self._move_to_pad()
+                    self.gcode.run_script_from_command(
+                        "G4 P%d" % self.snap_fan_dwell_ms)
+                self.move_to_wastebin()
+                toolhead.wait_moves()
+                return
             with self.part_fan_override(self.snap_fan_speed, restore=fan_after):
                 self.gcode.run_script_from_command(
                     "G4 P%d" % self.snap_fan_dwell_ms)

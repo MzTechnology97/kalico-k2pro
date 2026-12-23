@@ -284,3 +284,32 @@ def test_park_fan_turns_off_when_cool(
     result = box._park_fan_check(100.0)
     assert (calls == [0.0]) == expect_off
     assert (result == 102.0) == keeps_polling
+
+
+def test_snap_with_pad_wipes_hot_then_cools_on_the_pad():
+    import contextlib
+
+    steps = Recorder()
+    box = Box.__new__(Box)
+    box.printer = types.SimpleNamespace(
+        lookup_object=lambda name: types.SimpleNamespace(wait_moves=lambda: None))
+    box.gcode = steps
+    box.clean_pad_park = True
+    box.snap_fan_speed, box.snap_fan_dwell_ms = 1.0, 3000
+    box.retract_velocity = 3000.0
+
+    @contextlib.contextmanager
+    def fan(speed, restore=None):
+        steps.steps.append("fan %g" % speed)
+        yield
+        steps.steps.append("fan %g" % restore)
+
+    box.part_fan_override = fan
+    box.nozzle_clean = lambda: steps.steps.append("clean")
+    box._move_to_pad = lambda: steps.steps.append("pad")
+    box.move_to_wastebin = lambda: steps.steps.append("wastebin")
+    box.flush_clean_snap(fan_after=0.0)
+    # No fan over the wastebin: the tail is wiped soft, then cooled capped.
+    assert steps.steps[1:] == [
+        "M83", "G1 E-1.2 F3000", "clean", "fan 1", "pad", "G4 P3000",
+        "fan 0", "wastebin", "RESTORE_GCODE_STATE NAME=_box_snap_clean MOVE=0"]
