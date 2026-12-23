@@ -165,6 +165,11 @@ CLEAN_LIMIT_SCV = 5
 CLEAN_SERPENTINE_Y_STEP = 2.0
 CLEAN_SCRAPER_PASSES = 3
 CLEAN_SCRAPER_ROW_STEP = 1.0
+CLEAN_WIPER_SCRUBS = 3
+CLEAN_WIPER_STROKE_Y = 3.0
+CLEAN_WIPER_RADIUS = 2.0
+CLEAN_WIPER_CIRCLE_SEGMENTS = 16
+WASTEBIN_APPROACH_CLEARANCE = 10.0
 # Toolhead moves between the wastebin visits of a filament retry.
 DEFAULT_FILAMENT_RETRY_MOVES = "Y350, X300, Y50, X50"
 
@@ -1276,6 +1281,13 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
         self.clean_scraper_front_y = config.getfloat(
             "clean_scraper_front_y", self.clean_pad_back_y,
             maxval=self.clean_pad_back_y)
+        # Wiper centre X: after the strokes, small back-and-forth and
+        # circular scrubs there. Unset skips them.
+        self.clean_wiper_center_x = config.getfloat(
+            "clean_wiper_center_x", None)
+        # Leave the nozzle on the pad when the heater goes off outside a
+        # print: the silicone caps the tip, so it cools without a string.
+        self.clean_pad_park = config.getboolean("clean_pad_park", False)
         self.wastebin_x = config.getfloat("wastebin_pos_x", 133.0)
         self.wastebin_y = config.getfloat("wastebin_pos_y", 378.0)
         self.filament_retry_moves = _parse_retry_moves(config.get(
@@ -4416,7 +4428,8 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
             amplitude_x = (right - left) / 2.0
             segments = y_steps * 8
             self._service_move(y=back, velocity=self.travel_velocity)
-            self._service_move(x=right, velocity=self.clean_velocity)
+            # Over the wiper to the pad: same slow speed as the strokes.
+            self._service_move(x=right, velocity=self.clean_scraper_velocity)
             for pass_index in range(self.clean_pad_passes):
                 direction = -1.0 if (pass_index * y_steps) % 2 else 1.0
                 for index in range(1, segments + 1):
@@ -4440,6 +4453,27 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
                 for _index in range(CLEAN_SCRAPER_PASSES):
                     self._service_move(x=self.wastebin_x, velocity=scraper)
                     self._service_move(x=left, velocity=scraper)
+            wiper_x = self.clean_wiper_center_x
+            if wiper_x is not None:
+                self._service_move(x=wiper_x, y=back, velocity=scraper)
+                for _index in range(CLEAN_WIPER_SCRUBS):
+                    self._service_move(
+                        y=back - CLEAN_WIPER_STROKE_Y, velocity=scraper)
+                    self._service_move(y=back, velocity=scraper)
+                # Circles stay behind the Y limit: centre one radius in front.
+                circle_y = back - CLEAN_WIPER_RADIUS
+                self._service_move(
+                    x=wiper_x + CLEAN_WIPER_RADIUS, y=circle_y,
+                    velocity=scraper)
+                for _index in range(CLEAN_WIPER_SCRUBS):
+                    for step in range(1, CLEAN_WIPER_CIRCLE_SEGMENTS + 1):
+                        angle = (2.0 * math.pi * step
+                                 / CLEAN_WIPER_CIRCLE_SEGMENTS)
+                        self._service_move(
+                            x=wiper_x + CLEAN_WIPER_RADIUS * math.cos(angle),
+                            y=circle_y + CLEAN_WIPER_RADIUS * math.sin(angle),
+                            velocity=scraper)
+                self._service_move(x=wiper_x, y=back, velocity=scraper)
             self._service_move(x=self.wastebin_x, velocity=scraper)
             self._service_move(
                 y=self.wastebin_y, velocity=self.travel_velocity)
@@ -4447,6 +4481,24 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
         finally:
             restore_motion_limits(
                 self.gcode, "_box_clean_limits", include_gcode=True, move=0)
+
+    def park_on_pad(self):
+        """Rest the nozzle on the pad while it cools, if configured."""
+        if not self.clean_pad_park:
+            return
+        save_motion_limits(
+            self.printer, self.gcode, "_box_park_limits", include_gcode=True)
+        try:
+            self.gcode.run_script_from_command("G90")
+            self._service_move(
+                y=self.clean_pad_back_y, velocity=self.travel_velocity)
+            self._service_move(
+                x=(self.clean_pad_left_x + self.clean_pad_right_x) / 2.0,
+                velocity=self.clean_scraper_velocity)
+            self.printer.lookup_object("toolhead").wait_moves()
+        finally:
+            restore_motion_limits(
+                self.gcode, "_box_park_limits", include_gcode=True, move=0)
 
     def flush_clean_snap(self, fan_after=None):
         toolhead = self.printer.lookup_object("toolhead")
@@ -4492,12 +4544,19 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
                 "MINIMUM_CRUISE_RATIO=%g SQUARE_CORNER_VELOCITY=%d"
                 % (CLEAN_LIMIT_VELOCITY, CLEAN_LIMIT_ACCEL,
                    CLEAN_MINIMUM_CRUISE_RATIO, CLEAN_LIMIT_SCV))
+            # Never sweep sideways through the wipers at travel speed: leave
+            # their strip straight forward, cross in front of them, then go
+            # straight back onto the wastebin.
+            approach_y = min(
+                self.clean_pad_front_y, self.clean_scraper_front_y,
+                self.wastebin_y) - WASTEBIN_APPROACH_CLEARANCE
+            if position[1] > approach_y:
+                self._service_move(y=approach_y, velocity=self.clean_velocity)
             self._service_move(
-                x=self.wastebin_x + 10.0, y=self.wastebin_y,
+                x=self.wastebin_x, y=approach_y,
                 velocity=self.travel_velocity)
             self._service_move(
-                x=self.wastebin_x, y=self.wastebin_y,
-                velocity=self.travel_velocity)
+                y=self.wastebin_y, velocity=self.travel_velocity)
         finally:
             restore_motion_limits(
                 self.gcode, "_box_wastebin_limits", include_gcode=True, move=0)

@@ -65,6 +65,7 @@ def test_heated_unload_cleans_the_nozzle_before_the_heater_goes_off():
         move_to_wastebin=lambda: steps.steps.append("wastebin"),
         physical_unload=lambda **_kw: steps.steps.append("unload"),
         nozzle_clean=lambda: steps.steps.append("clean"),
+        park_on_pad=lambda: steps.steps.append("park"),
     )
     engine._remember_hotend_filament = lambda slot: None
     engine._purge_temperature = lambda source, target: 240
@@ -73,7 +74,7 @@ def test_heated_unload_cleans_the_nozzle_before_the_heater_goes_off():
     engine._clear_active_spool = lambda slot: None
     engine._info = lambda gcmd, msg: None
     engine.unload(None)
-    assert steps.steps == ["wastebin", "unload", "clean", "M104 S0"]
+    assert steps.steps == ["wastebin", "unload", "clean", "M104 S0", "park"]
 
 class GcmdError(Exception):
     pass
@@ -181,6 +182,7 @@ def test_nozzle_clean_scrapes_each_wiper_row_then_scrubs_the_pad():
     box.clean_pad_front_y, box.clean_pad_back_y = 324.0, 332.0
     box.clean_pad_passes = 1
     box.clean_scraper_front_y = 330.0
+    box.clean_wiper_center_x = None
     box.clean_velocity, box.clean_scraper_velocity = 9000.0, 4800.0
     box.travel_velocity = 18000.0
     box.wastebin_x, box.wastebin_y = 124.0, 329.0
@@ -194,9 +196,47 @@ def test_nozzle_clean_scrapes_each_wiper_row_then_scrubs_the_pad():
     rows = [y for x, y, v in moves if x is None and v == 4800.0]
     assert rows == [332.0, 331.0, 330.0]
     strokes = [x for x, y, v in moves if y is None and v == 4800.0]
-    assert strokes == [124.0, 155.0] * 9 + [124.0]
+    assert strokes == [168.0] + [124.0, 155.0] * 9 + [124.0]
     # Pad scrub first, from its back right corner; the scraper comes last
     # and its final stroke ends over the wastebin.
-    assert moves[:2] == [(None, 332.0, 18000.0), (168.0, None, 9000.0)]
+    assert moves[:2] == [(None, 332.0, 18000.0), (168.0, None, 4800.0)]
     assert moves.index((155.0, None, 9000.0)) < moves.index((None, 332.0, 4800.0))
     assert moves[-2:] == [(124.0, None, 4800.0), (None, 329.0, 18000.0)]
+
+
+def test_wiper_scrub_and_pad_park():
+    from extras import box as box_module
+
+    moves = []
+    box = Box.__new__(Box)
+    box.printer = types.SimpleNamespace(
+        lookup_object=lambda name: types.SimpleNamespace(wait_moves=lambda: None))
+    box.gcode = Recorder()
+    box.move_to_wastebin = lambda: None
+    box._service_move = lambda x=None, y=None, velocity=None: moves.append((x, y))
+    box.clean_pad_left_x, box.clean_pad_right_x = 155.0, 168.0
+    box.clean_pad_front_y, box.clean_pad_back_y = 324.0, 332.0
+    box.clean_pad_passes = 1
+    box.clean_scraper_front_y = 332.0
+    box.clean_wiper_center_x = 146.0
+    box.clean_pad_park = True
+    box.clean_velocity, box.clean_scraper_velocity = 9000.0, 4800.0
+    box.travel_velocity = 18000.0
+    box.wastebin_x, box.wastebin_y = 124.0, 329.0
+    saved = box_module.save_motion_limits, box_module.restore_motion_limits
+    box_module.save_motion_limits = lambda *a, **k: None
+    box_module.restore_motion_limits = lambda *a, **k: None
+    try:
+        box.nozzle_clean()
+        clean_moves = list(moves)
+        del moves[:]
+        box.park_on_pad()
+    finally:
+        box_module.save_motion_limits, box_module.restore_motion_limits = saved
+    start = clean_moves.index((146.0, 332.0))
+    assert clean_moves[start + 1:start + 7] == [(None, 329.0), (None, 332.0)] * 3
+    circle = clean_moves[start + 8:start + 8 + 48]
+    assert all(144.0 - 1e-6 <= x <= 148.0 + 1e-6 for x, y in circle)
+    assert all(328.0 - 1e-6 <= y <= 332.0 + 1e-6 for x, y in circle)
+    assert clean_moves[-3:] == [(146.0, 332.0), (124.0, None), (None, 329.0)]
+    assert moves == [(None, 332.0), (161.5, None)]

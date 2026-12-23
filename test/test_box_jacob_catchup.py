@@ -89,6 +89,8 @@ def make_box(homed="xyz", position=(0.0, 0.0, 5.0, 0.0), moves="Y300, X300"):
     box.reactor = types.SimpleNamespace(monotonic=lambda: 0.0)
     box.gcode = GCode()
     box.wastebin_x, box.wastebin_y = 124.0, 329.0
+    box.clean_pad_front_y, box.clean_scraper_front_y = 324.0, 330.0
+    box.clean_velocity = 9000.0
     box.travel_velocity = 18000.0
     box.filament_retry_moves = box_module._parse_retry_moves(moves, ConfigError)
     box._info = lambda gcmd, msg: None
@@ -136,10 +138,24 @@ def test_wastebin_target_is_the_configured_position(homed, monkeypatch):
     monkeypatch.setattr(
         box_module, "restore_motion_limits", lambda *a, **k: None)
     box.move_to_wastebin()
+    # Cross in front of the wipers (Y314), then straight back.
     if homed == "xyz":
-        assert box.gcode.scripts[-1] == "G0 X124 Y329 F18000"
+        assert box.gcode.scripts[-2:] == [
+            "G0 X124 Y314 F18000", "G0 Y329 F18000"]
     else:
-        assert box.printer.manual_moves[-1] == ((124.0, 329.0), 300.0)
+        assert box.printer.manual_moves[-2:] == [
+            ((124.0, 314.0), 300.0), ((None, 329.0), 300.0)]
+
+
+def test_wastebin_route_leaves_the_wiper_strip_straight_forward(monkeypatch):
+    box = make_box(homed="xyz", position=(161.5, 332.0, 5.0, 0.0))
+    monkeypatch.setattr(box_module, "save_motion_limits", lambda *a, **k: None)
+    monkeypatch.setattr(
+        box_module, "restore_motion_limits", lambda *a, **k: None)
+    box.move_to_wastebin()
+    moves = [s for s in box.gcode.scripts if s.startswith("G0")]
+    assert moves == [
+        "G0 Y314 F9000", "G0 X124 Y314 F18000", "G0 Y329 F18000"]
 
 
 @pytest.mark.parametrize("homed", ["xyz", "xy"])
