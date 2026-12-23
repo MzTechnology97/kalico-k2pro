@@ -1291,6 +1291,7 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
         # print: the silicone caps the tip, so it cools without a string.
         self.clean_pad_park = config.getboolean("clean_pad_park", False)
         self._park_fan_timer = None
+        self._park_fan_active = False
         self.wastebin_x = config.getfloat("wastebin_pos_x", 133.0)
         self.wastebin_y = config.getfloat("wastebin_pos_y", 378.0)
         # Scraper rows in front of the back row end here: further left they
@@ -4502,6 +4503,7 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
         if fan is None:
             return
         fan.fan.set_speed_from_command(1.0)
+        self._park_fan_active = True
         if self._park_fan_timer is None:
             self._park_fan_timer = self.reactor.register_timer(
                 self._park_fan_check)
@@ -4527,6 +4529,7 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
         """Turn the park cooling fan off once the nozzle is cool."""
         stats = self.printer.lookup_object("print_stats", None)
         if getattr(stats, "state", None) == "printing":
+            self._park_fan_active = False
             return self.reactor.NEVER  # the print owns the fan now
         extruder = self.printer.lookup_object("extruder").get_status(eventtime)
         if (extruder["target"] <= 0.0
@@ -4536,7 +4539,18 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
         # Cool, or heated again by a new operation: drop our full speed.
         if fan.get_status(eventtime)["value"] >= 1.0:
             fan.fan.set_speed(0.0)
+        self._park_fan_active = False
         return self.reactor.NEVER
+
+    def _stop_park_fan(self):
+        """A new operation leaves the pad: no park fan over the wipers."""
+        if not self._park_fan_active:
+            return
+        self._park_fan_active = False
+        self.reactor.update_timer(self._park_fan_timer, self.reactor.NEVER)
+        fan = self.printer.lookup_object("fan")
+        if fan.get_status(self.reactor.monotonic())["value"] >= 1.0:
+            fan.fan.set_speed_from_command(0.0)
 
     def flush_clean_snap(self, fan_after=None):
         toolhead = self.printer.lookup_object("toolhead")
@@ -4553,9 +4567,11 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
                         SNAP_RETRACT_MM, self.retract_velocity))
                 toolhead.wait_moves()
                 self.nozzle_clean()
+                # Fan only once resting on the pad: blowing while crossing
+                # the wiper smears a cooled tail up the nozzle.
+                self._move_to_pad()
                 with self.part_fan_override(
                         self.snap_fan_speed, restore=fan_after):
-                    self._move_to_pad()
                     self.gcode.run_script_from_command(
                         "G4 P%d" % self.snap_fan_dwell_ms)
                 self.move_to_wastebin()
@@ -4576,6 +4592,7 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
                 "RESTORE_GCODE_STATE NAME=_box_snap_clean MOVE=0")
 
     def move_to_wastebin(self):
+        self._stop_park_fan()
         toolhead = self.printer.lookup_object("toolhead")
         homed = toolhead.get_status(
             self.reactor.monotonic()).get("homed_axes", "")

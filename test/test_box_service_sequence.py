@@ -281,7 +281,9 @@ def test_park_fan_turns_off_when_cool(
     box.printer = types.SimpleNamespace(
         lookup_object=lambda name, default=None: objects[name])
     box.reactor = types.SimpleNamespace(NEVER=9e99)
+    box._park_fan_active = True
     result = box._park_fan_check(100.0)
+    assert box._park_fan_active == keeps_polling
     assert (calls == [0.0]) == expect_off
     assert (result == 102.0) == keeps_polling
 
@@ -311,5 +313,24 @@ def test_snap_with_pad_wipes_hot_then_cools_on_the_pad():
     box.flush_clean_snap(fan_after=0.0)
     # No fan over the wastebin: the tail is wiped soft, then cooled capped.
     assert steps.steps[1:] == [
-        "M83", "G1 E-1.2 F3000", "clean", "fan 1", "pad", "G4 P3000",
+        "M83", "G1 E-1.2 F3000", "clean", "pad", "fan 1", "G4 P3000",
         "fan 0", "wastebin", "RESTORE_GCODE_STATE NAME=_box_snap_clean MOVE=0"]
+
+
+@pytest.mark.parametrize("active, fan, expect_off", [
+    (True, 1.0, True), (True, 0.3, False), (False, 1.0, False)])
+def test_leaving_the_pad_stops_the_park_fan(active, fan, expect_off):
+    calls, timers = [], []
+    box = Box.__new__(Box)
+    box._park_fan_active = active
+    box._park_fan_timer = "timer"
+    box.reactor = types.SimpleNamespace(
+        NEVER=9e99, monotonic=lambda: 0.0,
+        update_timer=lambda t, when: timers.append(when))
+    box.printer = types.SimpleNamespace(lookup_object=lambda name: types.SimpleNamespace(
+        get_status=lambda t: {"value": fan},
+        fan=types.SimpleNamespace(set_speed_from_command=calls.append)))
+    box._stop_park_fan()
+    assert (calls == [0.0]) == expect_off
+    assert timers == ([9e99] if active else [])
+    assert box._park_fan_active is False
