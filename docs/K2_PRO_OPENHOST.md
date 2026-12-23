@@ -720,7 +720,7 @@ Kalico's `[axis_twist_compensation]` keeps one map per probe (KalicoCrew/kalico 
 
 Line values saved by an older Kalico (`z_compensations`) are imported by Kalico for the default probe. When that probe is at the nozzle they are moved to the probe beside it, which they were measured for.
 
-Hardware status: not yet tested on the K2 Pro.
+Hardware status: tested on the K2 Pro on 2026-12-21 with the Kalico MCU firmware (`load_cell_probe` as the reference probe, mixed mode): `G28`, `PRTOUCH_AXIS_TWIST_COMPENSATION` along X at Y=50, 150 and 250 (the three lines agree within ±0.016 mm), and `START_PRINT` with the line calibration and a 40x40 Cartographer scan mesh. The Cartographer as the only probe and the stock MCU firmware path are covered by unit tests only.
 
 
 ## Power-loss recovery on the K2 Pro
