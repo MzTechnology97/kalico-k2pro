@@ -340,3 +340,34 @@ def test_leaving_the_pad_stops_the_park_fan(active, fan, expect_off):
     assert (calls == [0.0]) == expect_off
     assert timers == ([9e99] if active else [])
     assert box._park_fan_active is False
+
+
+def test_park_scrubs_on_the_pad_until_the_nozzle_cools():
+    from extras import box as box_module
+
+    moves, temps = [], [200.0, 200.0, 100.0]
+    box = Box.__new__(Box)
+    box.printer = types.SimpleNamespace(
+        lookup_object=lambda name, default=0: types.SimpleNamespace(
+            wait_moves=lambda: None))
+    box.reactor = types.SimpleNamespace(monotonic=lambda: 0.0)
+    box.gcode = Recorder()
+    box._service_move = lambda x=None, y=None, velocity=None: moves.append(
+        (round(x, 6), round(y, 6)))
+    box.clean_pad_left_x, box.clean_pad_right_x = 155.0, 168.0
+    box.clean_pad_back_y = 332.0
+    extruder = types.SimpleNamespace(
+        get_status=lambda t: {"temperature": temps.pop(0)})
+    saved = box_module.save_motion_limits, box_module.restore_motion_limits
+    box_module.save_motion_limits = lambda *a, **k: None
+    box_module.restore_motion_limits = lambda *a, **k: None
+    try:
+        box._scrub_pad_while_hot(extruder)
+    finally:
+        box_module.save_motion_limits, box_module.restore_motion_limits = saved
+    # Two circles (the third reading is cool), then back on the park point.
+    assert len(moves) == 2 * box_module.PARK_SCRUB_SEGMENTS + 1
+    assert moves[-1] == (161.5, 332.0)
+    assert moves[box_module.PARK_SCRUB_SEGMENTS - 1] == (161.5, 332.0)
+    assert all(159.5 - 1e-6 <= x <= 163.5 + 1e-6 for x, y in moves)
+    assert all(328.0 - 1e-6 <= y <= 332.0 + 1e-6 for x, y in moves)

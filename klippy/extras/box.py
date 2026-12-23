@@ -173,6 +173,13 @@ CLEAN_WIPER_CIRCLE_SEGMENTS = 16
 PARK_FAN_OFF_TEMP = 60.0
 PARK_FAN_POLL = 2.0
 PARK_RETRACT_MM = 3.0
+# Small circles on the pad while the nozzle cools: soft residue is rubbed
+# off before it sets on the cone.
+PARK_SCRUB_UNTIL_TEMP = 120.0
+PARK_SCRUB_RADIUS = 2.0
+PARK_SCRUB_SEGMENTS = 8
+PARK_SCRUB_VELOCITY = 1200.0
+PARK_SCRUB_MAX_CIRCLES = 90
 # Toolhead moves between the wastebin visits of a filament retry.
 DEFAULT_FILAMENT_RETRY_MOVES = "Y350, X300, Y50, X50"
 
@@ -4522,6 +4529,44 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
                 self._park_fan_check)
         self.reactor.update_timer(
             self._park_fan_timer, self.reactor.monotonic() + PARK_FAN_POLL)
+        self._scrub_pad_while_hot(extruder)
+
+    def _scrub_pad_while_hot(self, extruder):
+        if extruder is None:
+            return
+
+        def hot():
+            return extruder.get_status(self.reactor.monotonic()).get(
+                "temperature", 0.0) > PARK_SCRUB_UNTIL_TEMP
+
+        if not hot():
+            return
+        toolhead = self.printer.lookup_object("toolhead")
+        center_x = (self.clean_pad_left_x + self.clean_pad_right_x) / 2.0
+        back = self.clean_pad_back_y
+        # Circles start and end on the parked point and never pass the back.
+        center_y = back - PARK_SCRUB_RADIUS
+        save_motion_limits(
+            self.printer, self.gcode, "_box_park_scrub", include_gcode=True)
+        try:
+            self.gcode.run_script_from_command("G90")
+            for _circle in range(PARK_SCRUB_MAX_CIRCLES):
+                for step in range(1, PARK_SCRUB_SEGMENTS + 1):
+                    angle = math.pi / 2.0 + (
+                        2.0 * math.pi * step / PARK_SCRUB_SEGMENTS)
+                    self._service_move(
+                        x=center_x + PARK_SCRUB_RADIUS * math.cos(angle),
+                        y=center_y + PARK_SCRUB_RADIUS * math.sin(angle),
+                        velocity=PARK_SCRUB_VELOCITY)
+                toolhead.wait_moves()
+                if not hot():
+                    break
+            self._service_move(
+                x=center_x, y=back, velocity=PARK_SCRUB_VELOCITY)
+            toolhead.wait_moves()
+        finally:
+            restore_motion_limits(
+                self.gcode, "_box_park_scrub", include_gcode=True, move=0)
 
     def _move_to_pad(self):
         save_motion_limits(
