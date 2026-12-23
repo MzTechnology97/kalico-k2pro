@@ -30,7 +30,7 @@ RS-485/CFS   -> /dev/k2-rs485  -> T113 ttyGS2 -> ttyS5
 Cartographer -> direct USB on the CM5
 ```
 
-The installer helper's udev rule creates the `/dev/k2-*` names (vendor `0525:a4a6`, interfaces 00/01/02), the same with the T113 on slot A or slot B. `config/k2/printer.cfg` ships slot A's `by-id` names and the installer switches them. Never use `/dev/ttyUSB0/1/2`.
+The installer helper's udev rule creates the `/dev/k2-*` names (vendor `0525:a4a6`, interfaces 00/01/02), the same with the T113 on slot A or slot B. `config/k2/printer.cfg` and the start gate use them. Never use `/dev/ttyUSB0/1/2`.
 The Klipper start gate (`scripts/install-k2-openhost-systemd-gate.sh`) waits for the transport devices before Klipper starts.
 
 - When the gadget reconnects (USB glitch, T113 bridge restart with a rebind) while Klipper still holds the old ports, the new ports come up as `ttyUSB2/3/4`.

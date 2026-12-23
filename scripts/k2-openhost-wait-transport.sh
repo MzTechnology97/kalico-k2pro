@@ -4,7 +4,7 @@ set -euo pipefail
 timeout="${K2_OPENHOST_TRANSPORT_TIMEOUT:-60}"
 # The T113 gadget channels by interface (if00 Main, if01 Nozzle, if02 RS-485),
 # the names printer.cfg uses: /dev/ttyUSBn numbers follow enumeration order.
-devices="${K2_OPENHOST_TRANSPORT_DEVICES:-/dev/serial/by-id/usb-Allwinner_Technology_Inc._Gadget_Serial-if00-port0 /dev/serial/by-id/usb-Allwinner_Technology_Inc._Gadget_Serial-if01-port0 /dev/serial/by-id/usb-Allwinner_Technology_Inc._Gadget_Serial-if02-port0}"
+devices="${K2_OPENHOST_TRANSPORT_DEVICES:-/dev/k2-main /dev/k2-nozzle /dev/k2-rs485}"
 started=$SECONDS
 
 echo "k2-openhost: waiting up to ${timeout}s for transport: ${devices}" >&2
