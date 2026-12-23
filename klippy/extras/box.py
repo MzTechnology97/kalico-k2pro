@@ -169,7 +169,6 @@ CLEAN_WIPER_SCRUBS = 3
 CLEAN_WIPER_STROKE_Y = 3.0
 CLEAN_WIPER_RADIUS = 2.0
 CLEAN_WIPER_CIRCLE_SEGMENTS = 16
-WASTEBIN_APPROACH_CLEARANCE = 10.0
 # Toolhead moves between the wastebin visits of a filament retry.
 DEFAULT_FILAMENT_RETRY_MOVES = "Y350, X300, Y50, X50"
 
@@ -1290,8 +1289,8 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
         self.clean_pad_park = config.getboolean("clean_pad_park", False)
         self.wastebin_x = config.getfloat("wastebin_pos_x", 133.0)
         self.wastebin_y = config.getfloat("wastebin_pos_y", 378.0)
-        # Leftmost X allowed behind wastebin_y: further left the head hits
-        # the wastebin flap lever. Scraper strokes end here.
+        # Scraper rows in front of the back row end here: further left they
+        # would bend the wastebin flap lever.
         self.clean_scraper_left_x = config.getfloat(
             "clean_scraper_left_x", self.wastebin_x)
         self.filament_retry_moves = _parse_retry_moves(config.get(
@@ -4431,9 +4430,6 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
             center_x = (left + right) / 2.0
             amplitude_x = (right - left) / 2.0
             segments = y_steps * 8
-            # Behind wastebin_y only right of the flap lever.
-            safe_x = self.clean_scraper_left_x
-            self._service_move(x=safe_x, velocity=self.travel_velocity)
             self._service_move(y=back, velocity=self.travel_velocity)
             # Over the wiper to the pad: same slow speed as the strokes.
             self._service_move(x=right, velocity=self.clean_scraper_velocity)
@@ -4457,8 +4453,11 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
             for row in range(rows + 1):
                 self._service_move(
                     y=back - row * CLEAN_SCRAPER_ROW_STEP, velocity=scraper)
+                # Only the back row reaches the wastebin and works the flap
+                # lever; rows further forward would bend it.
+                end_x = self.wastebin_x if not row else self.clean_scraper_left_x
                 for _index in range(CLEAN_SCRAPER_PASSES):
-                    self._service_move(x=safe_x, velocity=scraper)
+                    self._service_move(x=end_x, velocity=scraper)
                     self._service_move(x=left, velocity=scraper)
             wiper_x = self.clean_wiper_center_x
             if wiper_x is not None:
@@ -4481,11 +4480,10 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
                             y=circle_y + CLEAN_WIPER_RADIUS * math.sin(angle),
                             velocity=scraper)
                 self._service_move(x=wiper_x, y=back, velocity=scraper)
-            self._service_move(x=safe_x, velocity=scraper)
+            self._service_move(y=back, velocity=scraper)
+            self._service_move(x=self.wastebin_x, velocity=scraper)
             self._service_move(
                 y=self.wastebin_y, velocity=self.travel_velocity)
-            self._service_move(
-                x=self.wastebin_x, velocity=self.travel_velocity)
             toolhead.wait_moves()
         finally:
             restore_motion_limits(
@@ -4499,8 +4497,6 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
             self.printer, self.gcode, "_box_park_limits", include_gcode=True)
         try:
             self.gcode.run_script_from_command("G90")
-            self._service_move(
-                x=self.clean_scraper_left_x, velocity=self.travel_velocity)
             self._service_move(
                 y=self.clean_pad_back_y, velocity=self.travel_velocity)
             self._service_move(
@@ -4555,19 +4551,12 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
                 "MINIMUM_CRUISE_RATIO=%g SQUARE_CORNER_VELOCITY=%d"
                 % (CLEAN_LIMIT_VELOCITY, CLEAN_LIMIT_ACCEL,
                    CLEAN_MINIMUM_CRUISE_RATIO, CLEAN_LIMIT_SCV))
-            # Never sweep sideways through the wipers at travel speed: leave
-            # their strip straight forward, cross in front of them, then go
-            # straight back onto the wastebin.
-            approach_y = min(
-                self.clean_pad_front_y, self.clean_scraper_front_y,
-                self.wastebin_y) - WASTEBIN_APPROACH_CLEARANCE
-            if position[1] > approach_y:
-                self._service_move(y=approach_y, velocity=self.clean_velocity)
             self._service_move(
-                x=self.wastebin_x, y=approach_y,
+                x=self.wastebin_x + 10.0, y=self.wastebin_y,
                 velocity=self.travel_velocity)
             self._service_move(
-                y=self.wastebin_y, velocity=self.travel_velocity)
+                x=self.wastebin_x, y=self.wastebin_y,
+                velocity=self.travel_velocity)
         finally:
             restore_motion_limits(
                 self.gcode, "_box_wastebin_limits", include_gcode=True, move=0)
