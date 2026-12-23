@@ -169,6 +169,9 @@ CLEAN_WIPER_SCRUBS = 3
 CLEAN_WIPER_STROKE_Y = 3.0
 CLEAN_WIPER_RADIUS = 2.0
 CLEAN_WIPER_CIRCLE_SEGMENTS = 16
+# Part fan on while the nozzle cools on the pad, off below this temperature.
+PARK_FAN_OFF_TEMP = 60.0
+PARK_FAN_POLL = 2.0
 # Toolhead moves between the wastebin visits of a filament retry.
 DEFAULT_FILAMENT_RETRY_MOVES = "Y350, X300, Y50, X50"
 
@@ -1287,6 +1290,7 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
         # Leave the nozzle on the pad when the heater goes off outside a
         # print: the silicone caps the tip, so it cools without a string.
         self.clean_pad_park = config.getboolean("clean_pad_park", False)
+        self._park_fan_timer = None
         self.wastebin_x = config.getfloat("wastebin_pos_x", 133.0)
         self.wastebin_y = config.getfloat("wastebin_pos_y", 378.0)
         # Scraper rows in front of the back row end here: further left they
@@ -4506,6 +4510,30 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
         finally:
             restore_motion_limits(
                 self.gcode, "_box_park_limits", include_gcode=True, move=0)
+        fan = self.printer.lookup_object("fan", None)
+        if fan is None:
+            return
+        fan.fan.set_speed_from_command(1.0)
+        if self._park_fan_timer is None:
+            self._park_fan_timer = self.reactor.register_timer(
+                self._park_fan_check)
+        self.reactor.update_timer(
+            self._park_fan_timer, self.reactor.monotonic() + PARK_FAN_POLL)
+
+    def _park_fan_check(self, eventtime):
+        """Turn the park cooling fan off once the nozzle is cool."""
+        stats = self.printer.lookup_object("print_stats", None)
+        if getattr(stats, "state", None) == "printing":
+            return self.reactor.NEVER  # the print owns the fan now
+        extruder = self.printer.lookup_object("extruder").get_status(eventtime)
+        if (extruder["target"] <= 0.0
+                and extruder["temperature"] > PARK_FAN_OFF_TEMP):
+            return eventtime + PARK_FAN_POLL
+        fan = self.printer.lookup_object("fan")
+        # Cool, or heated again by a new operation: drop our full speed.
+        if fan.get_status(eventtime)["value"] >= 1.0:
+            fan.fan.set_speed(0.0)
+        return self.reactor.NEVER
 
     def flush_clean_snap(self, fan_after=None):
         toolhead = self.printer.lookup_object("toolhead")

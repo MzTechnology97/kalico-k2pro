@@ -220,7 +220,9 @@ def test_wiper_scrub_and_pad_park():
     moves = []
     box = Box.__new__(Box)
     box.printer = types.SimpleNamespace(
-        lookup_object=lambda name: types.SimpleNamespace(wait_moves=lambda: None))
+        lookup_object=lambda name, default=0: (
+            None if name == "fan"
+            else types.SimpleNamespace(wait_moves=lambda: None)))
     box.gcode = Recorder()
     box.move_to_wastebin = lambda: None
     box._service_move = lambda x=None, y=None, velocity=None: moves.append((x, y))
@@ -252,3 +254,33 @@ def test_wiper_scrub_and_pad_park():
     assert clean_moves[-4:] == [
         (146.0, 332.0), (None, 332.0), (124.0, None), (None, 329.0)]
     assert moves == [(None, 332.0), (161.5, None)]
+
+
+@pytest.mark.parametrize(
+    "state, target, temp, fan, expect_off, keeps_polling",
+    [
+        ("standby", 0.0, 200.0, 1.0, False, True),
+        ("standby", 0.0, 55.0, 1.0, True, False),
+        ("standby", 240.0, 200.0, 1.0, True, False),
+        ("standby", 0.0, 55.0, 0.4, False, False),
+        ("printing", 0.0, 200.0, 1.0, False, False),
+    ],
+)
+def test_park_fan_turns_off_when_cool(
+        state, target, temp, fan, expect_off, keeps_polling):
+    calls = []
+    objects = {
+        "print_stats": types.SimpleNamespace(state=state),
+        "extruder": types.SimpleNamespace(
+            get_status=lambda t: {"target": target, "temperature": temp}),
+        "fan": types.SimpleNamespace(
+            get_status=lambda t: {"value": fan},
+            fan=types.SimpleNamespace(set_speed=calls.append)),
+    }
+    box = Box.__new__(Box)
+    box.printer = types.SimpleNamespace(
+        lookup_object=lambda name, default=None: objects[name])
+    box.reactor = types.SimpleNamespace(NEVER=9e99)
+    result = box._park_fan_check(100.0)
+    assert (calls == [0.0]) == expect_off
+    assert (result == 102.0) == keeps_polling
