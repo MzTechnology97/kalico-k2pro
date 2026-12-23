@@ -1290,6 +1290,10 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
         self.clean_pad_park = config.getboolean("clean_pad_park", False)
         self.wastebin_x = config.getfloat("wastebin_pos_x", 133.0)
         self.wastebin_y = config.getfloat("wastebin_pos_y", 378.0)
+        # Leftmost X allowed behind wastebin_y: further left the head hits
+        # the wastebin flap lever. Scraper strokes end here.
+        self.clean_scraper_left_x = config.getfloat(
+            "clean_scraper_left_x", self.wastebin_x)
         self.filament_retry_moves = _parse_retry_moves(config.get(
             "filament_retry_moves", DEFAULT_FILAMENT_RETRY_MOVES),
             config.error)
@@ -4427,6 +4431,9 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
             center_x = (left + right) / 2.0
             amplitude_x = (right - left) / 2.0
             segments = y_steps * 8
+            # Behind wastebin_y only right of the flap lever.
+            safe_x = self.clean_scraper_left_x
+            self._service_move(x=safe_x, velocity=self.travel_velocity)
             self._service_move(y=back, velocity=self.travel_velocity)
             # Over the wiper to the pad: same slow speed as the strokes.
             self._service_move(x=right, velocity=self.clean_scraper_velocity)
@@ -4451,7 +4458,7 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
                 self._service_move(
                     y=back - row * CLEAN_SCRAPER_ROW_STEP, velocity=scraper)
                 for _index in range(CLEAN_SCRAPER_PASSES):
-                    self._service_move(x=self.wastebin_x, velocity=scraper)
+                    self._service_move(x=safe_x, velocity=scraper)
                     self._service_move(x=left, velocity=scraper)
             wiper_x = self.clean_wiper_center_x
             if wiper_x is not None:
@@ -4474,9 +4481,11 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
                             y=circle_y + CLEAN_WIPER_RADIUS * math.sin(angle),
                             velocity=scraper)
                 self._service_move(x=wiper_x, y=back, velocity=scraper)
-            self._service_move(x=self.wastebin_x, velocity=scraper)
+            self._service_move(x=safe_x, velocity=scraper)
             self._service_move(
                 y=self.wastebin_y, velocity=self.travel_velocity)
+            self._service_move(
+                x=self.wastebin_x, velocity=self.travel_velocity)
             toolhead.wait_moves()
         finally:
             restore_motion_limits(
@@ -4490,6 +4499,8 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
             self.printer, self.gcode, "_box_park_limits", include_gcode=True)
         try:
             self.gcode.run_script_from_command("G90")
+            self._service_move(
+                x=self.clean_scraper_left_x, velocity=self.travel_velocity)
             self._service_move(
                 y=self.clean_pad_back_y, velocity=self.travel_velocity)
             self._service_move(

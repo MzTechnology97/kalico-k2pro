@@ -186,6 +186,7 @@ def test_nozzle_clean_scrapes_each_wiper_row_then_scrubs_the_pad():
     box.clean_velocity, box.clean_scraper_velocity = 9000.0, 4800.0
     box.travel_velocity = 18000.0
     box.wastebin_x, box.wastebin_y = 124.0, 329.0
+    box.clean_scraper_left_x = 134.0
     saved = box_module.save_motion_limits, box_module.restore_motion_limits
     box_module.save_motion_limits = lambda *a, **k: None
     box_module.restore_motion_limits = lambda *a, **k: None
@@ -196,12 +197,19 @@ def test_nozzle_clean_scrapes_each_wiper_row_then_scrubs_the_pad():
     rows = [y for x, y, v in moves if x is None and v == 4800.0]
     assert rows == [332.0, 331.0, 330.0]
     strokes = [x for x, y, v in moves if y is None and v == 4800.0]
-    assert strokes == [168.0] + [124.0, 155.0] * 9 + [124.0]
+    assert strokes == [168.0] + [134.0, 155.0] * 9 + [134.0]
     # Pad scrub first, from its back right corner; the scraper comes last
     # and its final stroke ends over the wastebin.
-    assert moves[:2] == [(None, 332.0, 18000.0), (168.0, None, 4800.0)]
+    assert moves[:3] == [
+        (134.0, None, 18000.0), (None, 332.0, 18000.0), (168.0, None, 4800.0)]
     assert moves.index((155.0, None, 9000.0)) < moves.index((None, 332.0, 4800.0))
-    assert moves[-2:] == [(124.0, None, 4800.0), (None, 329.0, 18000.0)]
+    assert moves[-3:] == [
+        (134.0, None, 4800.0), (None, 329.0, 18000.0), (124.0, None, 18000.0)]
+    # Never behind the wastebin left of the flap lever.
+    x = y = None
+    for mx, my, _v in moves:
+        x, y = (mx if mx is not None else x), (my if my is not None else y)
+        assert not (x is not None and x < 134.0 and y is not None and y > 329.0)
 
 
 def test_wiper_scrub_and_pad_park():
@@ -223,6 +231,7 @@ def test_wiper_scrub_and_pad_park():
     box.clean_velocity, box.clean_scraper_velocity = 9000.0, 4800.0
     box.travel_velocity = 18000.0
     box.wastebin_x, box.wastebin_y = 124.0, 329.0
+    box.clean_scraper_left_x = 134.0
     saved = box_module.save_motion_limits, box_module.restore_motion_limits
     box_module.save_motion_limits = lambda *a, **k: None
     box_module.restore_motion_limits = lambda *a, **k: None
@@ -238,5 +247,6 @@ def test_wiper_scrub_and_pad_park():
     circle = clean_moves[start + 8:start + 8 + 48]
     assert all(144.0 - 1e-6 <= x <= 148.0 + 1e-6 for x, y in circle)
     assert all(328.0 - 1e-6 <= y <= 332.0 + 1e-6 for x, y in circle)
-    assert clean_moves[-3:] == [(146.0, 332.0), (124.0, None), (None, 329.0)]
-    assert moves == [(None, 332.0), (161.5, None)]
+    assert clean_moves[-4:] == [
+        (146.0, 332.0), (134.0, None), (None, 329.0), (124.0, None)]
+    assert moves == [(134.0, None), (None, 332.0), (161.5, None)]
