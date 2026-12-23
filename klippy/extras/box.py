@@ -4416,17 +4416,6 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
             amplitude_x = (right - left) / 2.0
             segments = y_steps * 8
             self._service_move(y=back, velocity=self.travel_velocity)
-            self._service_move(x=left, velocity=self.clean_velocity)
-            scraper = self.clean_scraper_velocity
-            rows = int(round(
-                (back - self.clean_scraper_front_y) / CLEAN_SCRAPER_ROW_STEP))
-            for row in range(rows + 1):
-                self._service_move(
-                    y=back - row * CLEAN_SCRAPER_ROW_STEP, velocity=scraper)
-                for _index in range(CLEAN_SCRAPER_PASSES):
-                    self._service_move(x=self.wastebin_x, velocity=scraper)
-                    self._service_move(x=left, velocity=scraper)
-            self._service_move(y=back, velocity=self.clean_velocity)
             self._service_move(x=right, velocity=self.clean_velocity)
             for pass_index in range(self.clean_pad_passes):
                 direction = -1.0 if (pass_index * y_steps) % 2 else 1.0
@@ -4439,8 +4428,19 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
                         x=x, y=y, velocity=self.clean_velocity)
                 self._service_move(x=center_x, velocity=self.clean_velocity)
                 self._service_move(y=back, velocity=self.clean_velocity)
-            self._service_move(
-                x=self.wastebin_x, velocity=self.clean_velocity)
+            # Scrape last, so the final edge to touch the tip is the one
+            # that throws the residue into the wastebin.
+            self._service_move(x=left, velocity=self.clean_velocity)
+            scraper = self.clean_scraper_velocity
+            rows = int(round(
+                (back - self.clean_scraper_front_y) / CLEAN_SCRAPER_ROW_STEP))
+            for row in range(rows + 1):
+                self._service_move(
+                    y=back - row * CLEAN_SCRAPER_ROW_STEP, velocity=scraper)
+                for _index in range(CLEAN_SCRAPER_PASSES):
+                    self._service_move(x=self.wastebin_x, velocity=scraper)
+                    self._service_move(x=left, velocity=scraper)
+            self._service_move(x=self.wastebin_x, velocity=scraper)
             self._service_move(
                 y=self.wastebin_y, velocity=self.travel_velocity)
             toolhead.wait_moves()

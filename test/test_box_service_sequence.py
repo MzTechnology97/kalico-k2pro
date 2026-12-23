@@ -194,6 +194,9 @@ def test_nozzle_clean_scrapes_each_wiper_row_then_scrubs_the_pad():
     rows = [y for x, y, v in moves if x is None and v == 4800.0]
     assert rows == [332.0, 331.0, 330.0]
     strokes = [x for x, y, v in moves if y is None and v == 4800.0]
-    assert strokes == [124.0, 155.0] * 9
-    # The pad scrub starts again from the back edge, at the pad speed.
-    assert moves[moves.index((None, 332.0, 9000.0)) + 1] == (168.0, None, 9000.0)
+    assert strokes == [124.0, 155.0] * 9 + [124.0]
+    # Pad scrub first, from its back right corner; the scraper comes last
+    # and its final stroke ends over the wastebin.
+    assert moves[:2] == [(None, 332.0, 18000.0), (168.0, None, 9000.0)]
+    assert moves.index((155.0, None, 9000.0)) < moves.index((None, 332.0, 4800.0))
+    assert moves[-2:] == [(124.0, None, 4800.0), (None, 329.0, 18000.0)]
