@@ -52,10 +52,10 @@ The three T113 bridges and the Cartographer:
 [mcu]              -> /dev/k2-main    (T113 ttyGS0 -> ttyS2)
 [mcu nozzle_mcu]   -> /dev/k2-nozzle  (T113 ttyGS1 -> ttyS3)
 [serial_485 ...]   -> /dev/k2-rs485   (T113 ttyGS2 -> ttyS5)
-Cartographer       -> direct USB on the host, /dev/serial/by-id/usb-Cartographer_...
+Cartographer       -> /dev/k2-cartographer, direct USB on the host
 ```
 
-The `/dev/k2-*` names come from the installer helper's udev rule and are the same with the T113 on slot A or slot B. `printer.cfg` in this folder ships the `by-id` names of slot A's stock gadget; the installer switches them to the udev names. Never use `/dev/ttyUSBn`: the numbers change when the gadget reconnects. The G-code folder is the CM5's `~/printer_data/gcodes`.
+The `/dev/k2-*` names come from the installer helper's udev rule and are the same with the T113 on slot A or slot B. `printer.cfg` in this folder uses them; without the helper, install its [udev rule](https://github.com/MzTechnology97/k2-openhost-installer-helper/blob/main/files/udev/99-k2-openhost.rules) first. Never use `/dev/ttyUSBn`: the numbers change when the gadget reconnects. The G-code folder is the CM5's `~/printer_data/gcodes`.
 
 `[z_align]` drives the K2 Pro bottom photoelectric switch (`PA15`, as in the Creality F012 stock config). Integrated `G28` uses it when Z is unknown, and `power_loss_recovery` (`z_reference: z_align`) uses it to re-reference Z after a power loss (see `docs/K2_PRO_OPENHOST.md`).
 
