@@ -763,12 +763,44 @@ Ported from Jacob10383's `native-mcu-beta`, in two parts.
 With a curve active:
 
 - a `SET_PRESSURE_ADVANCE ADVANCE=...` without `FLOW_EXPONENT`, as OrcaSlicer writes it, is reported and ignored;
-- the CFS still sets a slot's own pressure advance when the slot is loaded (see [Pressure advance and maximum flow per filament](#pressure-advance-and-maximum-flow-per-filament)), and that replaces the curve with the slot's single value. The filament library stores no curve yet.
-- `START_PRINT` switches a curve left over from the previous print back to the single value, so the curve has to be set again after `START_PRINT` (for example in the filament start G-code).
+- the CFS still sets a slot's own pressure advance when the slot is loaded (see [Pressure advance and maximum flow per filament](#pressure-advance-and-maximum-flow-per-filament)). That replaces the curve with the slot's single value, unless the slot's filament has adaptive pressure advance on (below);
+- `START_PRINT` switches a curve left over from the previous print back to the single value. A filament with adaptive pressure advance on gets its curve again at the print's first tool change; otherwise set the curve after `START_PRINT` (for example in the filament start G-code).
 
 Without `FLOW_EXPONENT` nothing changes in how pressure advance is set. The smoothing of pressure advance is computed differently from before (running sums over the moves in the smoothing window, for speed), for a single value too.
 
 Hardware status: tested on the K2 Pro (December 2026) with SUNLU Matte PETG HS at 245 °C. `TEST_PRESSURE_ADVANCE FLOWS=4,8,12,16,20` measured 0.051-0.058 at 4-8 mm³/s down to 0.034-0.035 at 20 mm³/s, and two runs gave `ADVANCE=0.32`-`0.39 FLOW_EXPONENT=0.73`-`0.79 MIN_FLOW=10`. With several flows the per-flow values repeat within ±0.002; the default two-step test varied more between runs. The same four Voron cubes printed with the curve and with the slicer's single value 0.048 showed no visible difference on corners or walls. The curve matters more on parts whose flow changes a lot within a layer. The `[pa_tester]` flows in Jacob's branch (slow 6, high 30 mm³/s, purge 20 mm) are from a K2 Plus; on the K2 Pro `high_flow: 12` was used.
+
+**Per filament, from the CFS library.** Off unless a filament's profile turns it on; nothing changes for the others. A custom library filament can carry two more fields:
+
+- `adaptive_pa`: `true` turns it on for that filament;
+- `pa_curve`: `{"advance": k, "flow_exponent": n, "min_flow": q0, "max_flow": q1}`, the values `SET_PRESSURE_ADVANCE` takes (`max_flow` optional, at least twice `min_flow`). Usually written by the calibration below.
+
+Both are left out of the library file when unset, so existing files load and save as before. Read-only catalog filaments and manual slot profiles have no curve.
+
+```text
+_BOX_FILAMENT_SET ID=90002 MATERIAL=PETG ADAPTIVE_PA=1          # turn it on (0 turns it off)
+_BOX_FILAMENT_SET ID=90002 MATERIAL=PETG PA_CURVE=0.36,0.76,10  # advance,flow_exponent,min_flow[,max_flow]; empty clears
+_BOX_PA_CALIBRATE SLOT=0                                         # measure and save the loaded slot's curve
+```
+
+Mainsail K2-OpenHost does the same from the filament library: an on/off switch and the curve fields in the profile editor, and **Calibrate adaptive PA…** in a custom profile's menu.
+
+When a slot is loaded and its filament has adaptive pressure advance on:
+
+- **With a curve**, the box sets it (`SET_PRESSURE_ADVANCE ADVANCE=k FLOW_EXPONENT=n MIN_FLOW=q0 MAX_FLOW=q1`, keeping `smooth_time`; `MAX_FLOW` is 50 when the curve has none). This also applies when the print file enables pressure advance for that filament: the extruder ignores the slicer's `ADVANCE=` line while the curve is active. If the extruder refuses the curve, the slot's single value is used and the reason is reported.
+- **Without a curve**, the slot gets its single value as before. Then:
+  - while idle, Mainsail and HelixScreen show a prompt (`// action:prompt_*`) offering to calibrate. **Calibrate** runs `_BOX_PA_CALIBRATE`. **Not now** keeps the single value and stops asking for that filament until Klipper restarts;
+  - during a print, including the first load after `START_PRINT`, there is no prompt, because it would hold up the print. The print uses the single value and the console says how to calibrate later.
+
+`_BOX_PA_CALIBRATE SLOT=<n>` needs the slot loaded, the printer idle and `[pa_tester]`. It:
+
+1. moves to the wastebin (`BOX_GO_TO_WASTEBIN`);
+2. heats to the slot's print temperature (`M109`);
+3. runs `TEST_PRESSURE_ADVANCE FLOWS=4,8,12,16,20`, leaving out flows above the filament's max flow (at least three must remain);
+4. sets the nozzle back to the temperature it had before, even if the test fails;
+5. saves the fitted curve in the filament's `pa_curve` and applies it.
+
+If the test fits no curve, nothing is saved.
 
 ## Host fan (CM5)
 
