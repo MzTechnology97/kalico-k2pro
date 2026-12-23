@@ -28,7 +28,7 @@ SENSOR_POLL = 0.1
 TEMP_TOLERANCE = 2.0
 TEMP_POLL = 0.5
 LONG_TEMP_WAIT = 5.0
-SNAP_RETRACT_MM = 1.2
+SNAP_RETRACT_MM = 3.0  # PETG keeps oozing through a shorter retract and smears the cone
 SERVICE_STATE = "box_change_recovery"
 
 
@@ -378,6 +378,7 @@ class BoxChangeEngine:
         self.clear_resume_recovery()
         if not request.print_context and request.flush:
             self.gcode.run_script_from_command("M104 S0")
+            self.box.park_on_pad()
         if not noop_reported:
             self._info(gcmd, "%s active in %.1fs" % (
                 target_label, self.printer.get_reactor().monotonic() - started))
@@ -453,6 +454,7 @@ class BoxChangeEngine:
                 self.box.nozzle_clean()
                 self._check_abort(fault_generation)
                 self.gcode.run_script_from_command("M104 S0")
+                self.box.park_on_pad()
             success = True
             self._info(
                 gcmd, "Unload complete%s"

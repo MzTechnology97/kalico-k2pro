@@ -164,10 +164,26 @@ CLEAN_MINIMUM_CRUISE_RATIO = 0.5
 CLEAN_LIMIT_SCV = 5
 CLEAN_SERPENTINE_Y_STEP = 2.0
 CLEAN_SCRAPER_PASSES = 3
+CLEAN_SCRAPER_ROW_STEP = 1.0
+CLEAN_WIPER_SCRUBS = 3
+CLEAN_WIPER_STROKE_Y = 3.0
+CLEAN_WIPER_RADIUS = 2.0
+CLEAN_WIPER_CIRCLE_SEGMENTS = 16
+# Part fan on while the nozzle cools on the pad, off below this temperature.
+PARK_FAN_OFF_TEMP = 60.0
+PARK_FAN_POLL = 2.0
+PARK_RETRACT_MM = 3.0
+# Small circles on the pad while the nozzle cools: soft residue is rubbed
+# off before it sets on the cone.
+PARK_SCRUB_UNTIL_TEMP = 170.0
+PARK_SCRUB_RADIUS = 2.0
+PARK_SCRUB_SEGMENTS = 8
+PARK_SCRUB_VELOCITY = 3000.0
+PARK_SCRUB_MAX_CIRCLES = 60
 # Toolhead moves between the wastebin visits of a filament retry.
 DEFAULT_FILAMENT_RETRY_MOVES = "Y350, X300, Y50, X50"
 
-SNAP_RETRACT_MM = 1.2
+SNAP_RETRACT_MM = 3.0  # PETG keeps oozing through a shorter retract and smears the cone
 
 CUT_SAFE_Z = 2.0
 CUT_LIMIT_VELOCITY = 800
@@ -1270,8 +1286,26 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
         if (self.clean_pad_left_x >= self.clean_pad_right_x
                 or self.clean_pad_front_y >= self.clean_pad_back_y):
             raise config.error("Invalid clean pad boundaries")
+        # Wiper between the wastebin and the pad (e.g. a Bambu H2D silicone
+        # wiper): scraper strokes run on rows from the pad back to this Y.
+        self.clean_scraper_front_y = config.getfloat(
+            "clean_scraper_front_y", self.clean_pad_back_y,
+            maxval=self.clean_pad_back_y)
+        # Wiper centre X: after the strokes, small back-and-forth and
+        # circular scrubs there. Unset skips them.
+        self.clean_wiper_center_x = config.getfloat(
+            "clean_wiper_center_x", None)
+        # Leave the nozzle on the pad when the heater goes off outside a
+        # print: the silicone caps the tip, so it cools without a string.
+        self.clean_pad_park = config.getboolean("clean_pad_park", False)
+        self._park_fan_timer = None
+        self._park_fan_active = False
         self.wastebin_x = config.getfloat("wastebin_pos_x", 133.0)
         self.wastebin_y = config.getfloat("wastebin_pos_y", 378.0)
+        # Scraper rows in front of the back row end here: further left they
+        # would bend the wastebin flap lever.
+        self.clean_scraper_left_x = config.getfloat(
+            "clean_scraper_left_x", self.wastebin_x)
         self.filament_retry_moves = _parse_retry_moves(config.get(
             "filament_retry_moves", DEFAULT_FILAMENT_RETRY_MOVES),
             config.error)
@@ -1281,6 +1315,8 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
             "z_velocity", 600.0, above=0.0)
         self.clean_velocity = config.getfloat(
             "clean_velocity", 12000.0, above=0.0)
+        self.clean_scraper_velocity = config.getfloat(
+            "clean_scraper_velocity", self.clean_velocity, above=0.0)
         self.snap_fan_speed = config.getfloat(
             "snap_fan_speed", 1.0, minval=0.0, maxval=1.0)
         self.snap_fan_dwell_ms = config.getint(
@@ -4408,12 +4444,8 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
             amplitude_x = (right - left) / 2.0
             segments = y_steps * 8
             self._service_move(y=back, velocity=self.travel_velocity)
-            self._service_move(x=left, velocity=self.clean_velocity)
-            for _index in range(CLEAN_SCRAPER_PASSES):
-                self._service_move(
-                    x=self.wastebin_x, velocity=self.clean_velocity)
-                self._service_move(x=left, velocity=self.clean_velocity)
-            self._service_move(x=right, velocity=self.clean_velocity)
+            # Over the wiper to the pad: same slow speed as the strokes.
+            self._service_move(x=right, velocity=self.clean_scraper_velocity)
             for pass_index in range(self.clean_pad_passes):
                 direction = -1.0 if (pass_index * y_steps) % 2 else 1.0
                 for index in range(1, segments + 1):
@@ -4425,8 +4457,44 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
                         x=x, y=y, velocity=self.clean_velocity)
                 self._service_move(x=center_x, velocity=self.clean_velocity)
                 self._service_move(y=back, velocity=self.clean_velocity)
-            self._service_move(
-                x=self.wastebin_x, velocity=self.clean_velocity)
+            # Scrape last, so the final edge to touch the tip is the one
+            # that throws the residue into the wastebin.
+            self._service_move(x=left, velocity=self.clean_velocity)
+            scraper = self.clean_scraper_velocity
+            rows = int(round(
+                (back - self.clean_scraper_front_y) / CLEAN_SCRAPER_ROW_STEP))
+            for row in range(rows + 1):
+                self._service_move(
+                    y=back - row * CLEAN_SCRAPER_ROW_STEP, velocity=scraper)
+                # Only the back row reaches the wastebin and works the flap
+                # lever; rows further forward would bend it.
+                end_x = self.wastebin_x if not row else self.clean_scraper_left_x
+                for _index in range(CLEAN_SCRAPER_PASSES):
+                    self._service_move(x=end_x, velocity=scraper)
+                    self._service_move(x=left, velocity=scraper)
+            wiper_x = self.clean_wiper_center_x
+            if wiper_x is not None:
+                self._service_move(x=wiper_x, y=back, velocity=scraper)
+                for _index in range(CLEAN_WIPER_SCRUBS):
+                    self._service_move(
+                        y=back - CLEAN_WIPER_STROKE_Y, velocity=scraper)
+                    self._service_move(y=back, velocity=scraper)
+                # Circles stay behind the Y limit: centre one radius in front.
+                circle_y = back - CLEAN_WIPER_RADIUS
+                self._service_move(
+                    x=wiper_x + CLEAN_WIPER_RADIUS, y=circle_y,
+                    velocity=scraper)
+                for _index in range(CLEAN_WIPER_SCRUBS):
+                    for step in range(1, CLEAN_WIPER_CIRCLE_SEGMENTS + 1):
+                        angle = (2.0 * math.pi * step
+                                 / CLEAN_WIPER_CIRCLE_SEGMENTS)
+                        self._service_move(
+                            x=wiper_x + CLEAN_WIPER_RADIUS * math.cos(angle),
+                            y=circle_y + CLEAN_WIPER_RADIUS * math.sin(angle),
+                            velocity=scraper)
+                self._service_move(x=wiper_x, y=back, velocity=scraper)
+            self._service_move(y=back, velocity=scraper)
+            self._service_move(x=self.wastebin_x, velocity=scraper)
             self._service_move(
                 y=self.wastebin_y, velocity=self.travel_velocity)
             toolhead.wait_moves()
@@ -4434,11 +4502,136 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
             restore_motion_limits(
                 self.gcode, "_box_clean_limits", include_gcode=True, move=0)
 
+    def park_on_pad(self):
+        """Rest the nozzle on the pad while it cools, if configured."""
+        if not self.clean_pad_park:
+            return
+        extruder = self.printer.lookup_object("extruder", None)
+        if extruder is not None and extruder.get_status(
+                self.reactor.monotonic()).get("can_extrude"):
+            # Relieve the melt pressure: a hot nozzle that keeps oozing onto
+            # the pad pushes the ooze up around its cone.
+            self.gcode.run_script_from_command(
+                "SAVE_GCODE_STATE NAME=_box_park_retract")
+            self.gcode.run_script_from_command("M83")
+            self.gcode.run_script_from_command(
+                "G1 E-%.1f F%.0f" % (PARK_RETRACT_MM, self.retract_velocity))
+            self.gcode.run_script_from_command(
+                "RESTORE_GCODE_STATE NAME=_box_park_retract MOVE=0")
+        self._move_to_pad()
+        fan = self.printer.lookup_object("fan", None)
+        if fan is None:
+            return
+        fan.fan.set_speed_from_command(1.0)
+        self._park_fan_active = True
+        if self._park_fan_timer is None:
+            self._park_fan_timer = self.reactor.register_timer(
+                self._park_fan_check)
+        self.reactor.update_timer(
+            self._park_fan_timer, self.reactor.monotonic() + PARK_FAN_POLL)
+        self._scrub_pad_while_hot(extruder)
+
+    def _scrub_pad_while_hot(self, extruder):
+        if extruder is None:
+            return
+
+        def hot():
+            return extruder.get_status(self.reactor.monotonic()).get(
+                "temperature", 0.0) > PARK_SCRUB_UNTIL_TEMP
+
+        if not hot():
+            return
+        toolhead = self.printer.lookup_object("toolhead")
+        center_x = (self.clean_pad_left_x + self.clean_pad_right_x) / 2.0
+        back = self.clean_pad_back_y
+        # Circles start and end on the parked point and never pass the back.
+        center_y = back - PARK_SCRUB_RADIUS
+        save_motion_limits(
+            self.printer, self.gcode, "_box_park_scrub", include_gcode=True)
+        try:
+            self.gcode.run_script_from_command("G90")
+            for _circle in range(PARK_SCRUB_MAX_CIRCLES):
+                for step in range(1, PARK_SCRUB_SEGMENTS + 1):
+                    angle = math.pi / 2.0 + (
+                        2.0 * math.pi * step / PARK_SCRUB_SEGMENTS)
+                    self._service_move(
+                        x=center_x + PARK_SCRUB_RADIUS * math.cos(angle),
+                        y=center_y + PARK_SCRUB_RADIUS * math.sin(angle),
+                        velocity=PARK_SCRUB_VELOCITY)
+                toolhead.wait_moves()
+                if not hot():
+                    break
+            self._service_move(
+                x=center_x, y=back, velocity=PARK_SCRUB_VELOCITY)
+            toolhead.wait_moves()
+        finally:
+            restore_motion_limits(
+                self.gcode, "_box_park_scrub", include_gcode=True, move=0)
+
+    def _move_to_pad(self):
+        save_motion_limits(
+            self.printer, self.gcode, "_box_park_limits", include_gcode=True)
+        try:
+            self.gcode.run_script_from_command("G90")
+            self._service_move(
+                y=self.clean_pad_back_y, velocity=self.travel_velocity)
+            self._service_move(
+                x=(self.clean_pad_left_x + self.clean_pad_right_x) / 2.0,
+                velocity=self.clean_scraper_velocity)
+            self.printer.lookup_object("toolhead").wait_moves()
+        finally:
+            restore_motion_limits(
+                self.gcode, "_box_park_limits", include_gcode=True, move=0)
+
+    def _park_fan_check(self, eventtime):
+        """Turn the park cooling fan off once the nozzle is cool."""
+        stats = self.printer.lookup_object("print_stats", None)
+        if getattr(stats, "state", None) == "printing":
+            self._park_fan_active = False
+            return self.reactor.NEVER  # the print owns the fan now
+        extruder = self.printer.lookup_object("extruder").get_status(eventtime)
+        if (extruder["target"] <= 0.0
+                and extruder["temperature"] > PARK_FAN_OFF_TEMP):
+            return eventtime + PARK_FAN_POLL
+        fan = self.printer.lookup_object("fan")
+        # Cool, or heated again by a new operation: drop our full speed.
+        if fan.get_status(eventtime)["value"] >= 1.0:
+            fan.fan.set_speed(0.0)
+        self._park_fan_active = False
+        return self.reactor.NEVER
+
+    def _stop_park_fan(self):
+        """A new operation leaves the pad: no park fan over the wipers."""
+        if not self._park_fan_active:
+            return
+        self._park_fan_active = False
+        self.reactor.update_timer(self._park_fan_timer, self.reactor.NEVER)
+        fan = self.printer.lookup_object("fan")
+        if fan.get_status(self.reactor.monotonic())["value"] >= 1.0:
+            fan.fan.set_speed_from_command(0.0)
+
     def flush_clean_snap(self, fan_after=None):
         toolhead = self.printer.lookup_object("toolhead")
         toolhead.wait_moves()
         self.gcode.run_script_from_command("SAVE_GCODE_STATE NAME=_box_snap_clean")
         try:
+            if self.clean_pad_park:
+                # Wipe while the purge tail is still soft, then cool with the
+                # tip free over the wastebin: a tail cooled before the wipe
+                # curls up onto the nozzle, ooze pressed on the pad climbs
+                # around the cone.
+                self.gcode.run_script_from_command("M83")
+                self.gcode.run_script_from_command(
+                    "G1 E-%.1f F%.0f" % (
+                        SNAP_RETRACT_MM, self.retract_velocity))
+                toolhead.wait_moves()
+                self.nozzle_clean()
+                with self.part_fan_override(
+                        self.snap_fan_speed, restore=fan_after):
+                    self.gcode.run_script_from_command(
+                        "G4 P%d" % self.snap_fan_dwell_ms)
+                toolhead.wait_moves()
+                return
             with self.part_fan_override(self.snap_fan_speed, restore=fan_after):
                 self.gcode.run_script_from_command(
                     "G4 P%d" % self.snap_fan_dwell_ms)
@@ -4454,6 +4647,7 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
                 "RESTORE_GCODE_STATE NAME=_box_snap_clean MOVE=0")
 
     def move_to_wastebin(self):
+        self._stop_park_fan()
         toolhead = self.printer.lookup_object("toolhead")
         homed = toolhead.get_status(
             self.reactor.monotonic()).get("homed_axes", "")

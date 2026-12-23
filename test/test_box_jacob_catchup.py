@@ -89,6 +89,7 @@ def make_box(homed="xyz", position=(0.0, 0.0, 5.0, 0.0), moves="Y300, X300"):
     box.reactor = types.SimpleNamespace(monotonic=lambda: 0.0)
     box.gcode = GCode()
     box.wastebin_x, box.wastebin_y = 124.0, 329.0
+    box._park_fan_active = False
     box.travel_velocity = 18000.0
     box.filament_retry_moves = box_module._parse_retry_moves(moves, ConfigError)
     box._info = lambda gcmd, msg: None
