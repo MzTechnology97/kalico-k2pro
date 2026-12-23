@@ -91,8 +91,9 @@ this machine's libraries. On the printer both live in `~/printer_data/config/`.
 The base snapshot above retains its other machine-specific settings. The RFID
 geometry overlay now includes `macros/box_spool_profiles.cfg` for CFG6 SGF1/RH1
 R3, BIN SHA `a6dec25c74e7d259eec0387193548a0c3cc78ec9fc4ddc35824f0fe0965385b8`.
-The active reference Bambu geometry is `bambu = 1, 260.8, 508.3`: approximately
-83 mm bare cardboard outer diameter and a measured full-spool circumference.
-It replaces the provisional nearly-empty anchor. With the retained generation1
+The active reference Bambu geometry is `bambu = 1, 284.7, 508.3`: an
+effective core corrected from a physical runout (19655 of 327000 mm) and a
+measured full-spool circumference. The bare cardboard (83 mm, 260.8) read too
+high at the end of the spool. With that earlier core and the retained generation1
 measurements, CFS reported slot2=100% and slot4=12%, without another scan.
 See [the calibration procedure](../../../../docs/CFS_SPOOL_CALIBRATION.md).
