@@ -175,11 +175,11 @@ PARK_FAN_POLL = 2.0
 PARK_RETRACT_MM = 3.0
 # Small circles on the pad while the nozzle cools: soft residue is rubbed
 # off before it sets on the cone.
-PARK_SCRUB_UNTIL_TEMP = 120.0
+PARK_SCRUB_UNTIL_TEMP = 170.0
 PARK_SCRUB_RADIUS = 2.0
 PARK_SCRUB_SEGMENTS = 8
-PARK_SCRUB_VELOCITY = 1200.0
-PARK_SCRUB_MAX_CIRCLES = 90
+PARK_SCRUB_VELOCITY = 3000.0
+PARK_SCRUB_MAX_CIRCLES = 60
 # Toolhead moves between the wastebin visits of a filament retry.
 DEFAULT_FILAMENT_RETRY_MOVES = "Y350, X300, Y50, X50"
 
