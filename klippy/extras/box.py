@@ -164,6 +164,7 @@ CLEAN_MINIMUM_CRUISE_RATIO = 0.5
 CLEAN_LIMIT_SCV = 5
 CLEAN_SERPENTINE_Y_STEP = 2.0
 CLEAN_SCRAPER_PASSES = 3
+CLEAN_SCRAPER_ROW_STEP = 1.0
 # Toolhead moves between the wastebin visits of a filament retry.
 DEFAULT_FILAMENT_RETRY_MOVES = "Y350, X300, Y50, X50"
 
@@ -1270,6 +1271,11 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
         if (self.clean_pad_left_x >= self.clean_pad_right_x
                 or self.clean_pad_front_y >= self.clean_pad_back_y):
             raise config.error("Invalid clean pad boundaries")
+        # Wiper between the wastebin and the pad (e.g. a Bambu H2D silicone
+        # wiper): scraper strokes run on rows from the pad back to this Y.
+        self.clean_scraper_front_y = config.getfloat(
+            "clean_scraper_front_y", self.clean_pad_back_y,
+            maxval=self.clean_pad_back_y)
         self.wastebin_x = config.getfloat("wastebin_pos_x", 133.0)
         self.wastebin_y = config.getfloat("wastebin_pos_y", 378.0)
         self.filament_retry_moves = _parse_retry_moves(config.get(
@@ -1281,6 +1287,8 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
             "z_velocity", 600.0, above=0.0)
         self.clean_velocity = config.getfloat(
             "clean_velocity", 12000.0, above=0.0)
+        self.clean_scraper_velocity = config.getfloat(
+            "clean_scraper_velocity", self.clean_velocity, above=0.0)
         self.snap_fan_speed = config.getfloat(
             "snap_fan_speed", 1.0, minval=0.0, maxval=1.0)
         self.snap_fan_dwell_ms = config.getint(
@@ -4409,10 +4417,16 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
             segments = y_steps * 8
             self._service_move(y=back, velocity=self.travel_velocity)
             self._service_move(x=left, velocity=self.clean_velocity)
-            for _index in range(CLEAN_SCRAPER_PASSES):
+            scraper = self.clean_scraper_velocity
+            rows = int(round(
+                (back - self.clean_scraper_front_y) / CLEAN_SCRAPER_ROW_STEP))
+            for row in range(rows + 1):
                 self._service_move(
-                    x=self.wastebin_x, velocity=self.clean_velocity)
-                self._service_move(x=left, velocity=self.clean_velocity)
+                    y=back - row * CLEAN_SCRAPER_ROW_STEP, velocity=scraper)
+                for _index in range(CLEAN_SCRAPER_PASSES):
+                    self._service_move(x=self.wastebin_x, velocity=scraper)
+                    self._service_move(x=left, velocity=scraper)
+            self._service_move(y=back, velocity=self.clean_velocity)
             self._service_move(x=right, velocity=self.clean_velocity)
             for pass_index in range(self.clean_pad_passes):
                 direction = -1.0 if (pass_index * y_steps) % 2 else 1.0

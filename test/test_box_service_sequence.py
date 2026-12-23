@@ -164,3 +164,36 @@ def test_box_units_report_the_state_payload_length():
     assert box._box_unit_statuses()[0]["state_payload_bytes"] == 6
     box.box_replies = {}
     assert box._box_unit_statuses()[0]["state_payload_bytes"] is None
+
+
+def test_nozzle_clean_scrapes_each_wiper_row_then_scrubs_the_pad():
+    from extras import box as box_module
+
+    moves = []
+    box = Box.__new__(Box)
+    box.printer = types.SimpleNamespace(
+        lookup_object=lambda name: types.SimpleNamespace(wait_moves=lambda: None))
+    box.gcode = Recorder()
+    box.move_to_wastebin = lambda: None
+    box._service_move = lambda x=None, y=None, velocity=None: moves.append(
+        (x, y, velocity))
+    box.clean_pad_left_x, box.clean_pad_right_x = 155.0, 168.0
+    box.clean_pad_front_y, box.clean_pad_back_y = 324.0, 332.0
+    box.clean_pad_passes = 1
+    box.clean_scraper_front_y = 330.0
+    box.clean_velocity, box.clean_scraper_velocity = 9000.0, 4800.0
+    box.travel_velocity = 18000.0
+    box.wastebin_x, box.wastebin_y = 124.0, 329.0
+    saved = box_module.save_motion_limits, box_module.restore_motion_limits
+    box_module.save_motion_limits = lambda *a, **k: None
+    box_module.restore_motion_limits = lambda *a, **k: None
+    try:
+        box.nozzle_clean()
+    finally:
+        box_module.save_motion_limits, box_module.restore_motion_limits = saved
+    rows = [y for x, y, v in moves if x is None and v == 4800.0]
+    assert rows == [332.0, 331.0, 330.0]
+    strokes = [x for x, y, v in moves if y is None and v == 4800.0]
+    assert strokes == [124.0, 155.0] * 9
+    # The pad scrub starts again from the back edge, at the pad speed.
+    assert moves[moves.index((None, 332.0, 9000.0)) + 1] == (168.0, None, 9000.0)
