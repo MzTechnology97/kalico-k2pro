@@ -720,7 +720,7 @@ Kalico's `[axis_twist_compensation]` keeps one map per probe (KalicoCrew/kalico 
 
 Line values saved by an older Kalico (`z_compensations`) are imported by Kalico for the default probe. When that probe is at the nozzle they are moved to the probe beside it, which they were measured for.
 
-Hardware status: not yet tested on the K2 Pro.
+Hardware status: tested on the reference K2 Pro on 2026-12-21 (kalico #120): `PRTOUCH_AXIS_TWIST_COMPENSATION AXIS=X` with a cold nozzle, 5 points, 57-59 s per line, lines at Y=50, 150 and 250 within ±0.016 mm; a full `START_PRINT` with the hot twist line and a 40x40 Cartographer mesh printed normally. It runs before every print since.
 
 
 ## Power-loss recovery on the K2 Pro
