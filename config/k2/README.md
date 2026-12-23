@@ -136,7 +136,7 @@ K2 Plus dimensions, service coordinates and hardware mappings must not be assume
 ## CFS R3 vendor geometry
 
 [`macros/box_spool_profiles.cfg`](macros/box_spool_profiles.cfg) contains the
-reference Bambu profile: `bambu = 1, 260.8, 508.3` (core/full circumferences in
+reference Bambu profile: `bambu = 1, 284.7, 508.3` (effective core/full circumferences in
 millimeters). It requires the paired CFS SGF1/RH1 R3 image and the Bambu RFID
 decoder. Its include is commented in the generic printer profile; enable it
 once when installing the matching firmware. The CM5 reference profile includes
