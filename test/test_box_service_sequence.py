@@ -222,7 +222,11 @@ def test_wiper_scrub_and_pad_park():
     box.printer = types.SimpleNamespace(
         lookup_object=lambda name, default=0: (
             None if name == "fan"
-            else types.SimpleNamespace(wait_moves=lambda: None)))
+            else types.SimpleNamespace(
+                wait_moves=lambda: None,
+                get_status=lambda t: {"can_extrude": True})))
+    box.reactor = types.SimpleNamespace(monotonic=lambda: 0.0)
+    box.retract_velocity = 3000.0
     box.gcode = Recorder()
     box.move_to_wastebin = lambda: None
     box._service_move = lambda x=None, y=None, velocity=None: moves.append((x, y))
@@ -254,6 +258,8 @@ def test_wiper_scrub_and_pad_park():
     assert clean_moves[-4:] == [
         (146.0, 332.0), (None, 332.0), (124.0, None), (None, 329.0)]
     assert moves == [(None, 332.0), (161.5, None)]
+    # Hot nozzle: pressure relieved before it rests on the pad.
+    assert "G1 E-3.0 F3000" in box.gcode.steps
 
 
 @pytest.mark.parametrize(
@@ -288,7 +294,7 @@ def test_park_fan_turns_off_when_cool(
     assert (result == 102.0) == keeps_polling
 
 
-def test_snap_with_pad_wipes_hot_then_cools_on_the_pad():
+def test_snap_with_pad_wipes_hot_then_cools_over_the_wastebin():
     import contextlib
 
     steps = Recorder()
@@ -311,10 +317,10 @@ def test_snap_with_pad_wipes_hot_then_cools_on_the_pad():
     box._move_to_pad = lambda: steps.steps.append("pad")
     box.move_to_wastebin = lambda: steps.steps.append("wastebin")
     box.flush_clean_snap(fan_after=0.0)
-    # No fan over the wastebin: the tail is wiped soft, then cooled capped.
+    # Wiped while soft, then cooled with the tip free over the wastebin.
     assert steps.steps[1:] == [
-        "M83", "G1 E-1.2 F3000", "clean", "pad", "fan 1", "G4 P3000",
-        "fan 0", "wastebin", "RESTORE_GCODE_STATE NAME=_box_snap_clean MOVE=0"]
+        "M83", "G1 E-1.2 F3000", "clean", "fan 1", "G4 P3000",
+        "fan 0", "RESTORE_GCODE_STATE NAME=_box_snap_clean MOVE=0"]
 
 
 @pytest.mark.parametrize("active, fan, expect_off", [

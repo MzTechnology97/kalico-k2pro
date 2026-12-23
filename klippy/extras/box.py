@@ -172,6 +172,7 @@ CLEAN_WIPER_CIRCLE_SEGMENTS = 16
 # Part fan on while the nozzle cools on the pad, off below this temperature.
 PARK_FAN_OFF_TEMP = 60.0
 PARK_FAN_POLL = 2.0
+PARK_RETRACT_MM = 3.0
 # Toolhead moves between the wastebin visits of a filament retry.
 DEFAULT_FILAMENT_RETRY_MOVES = "Y350, X300, Y50, X50"
 
@@ -4498,6 +4499,18 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
         """Rest the nozzle on the pad while it cools, if configured."""
         if not self.clean_pad_park:
             return
+        extruder = self.printer.lookup_object("extruder", None)
+        if extruder is not None and extruder.get_status(
+                self.reactor.monotonic()).get("can_extrude"):
+            # Relieve the melt pressure: a hot nozzle that keeps oozing onto
+            # the pad pushes the ooze up around its cone.
+            self.gcode.run_script_from_command(
+                "SAVE_GCODE_STATE NAME=_box_park_retract")
+            self.gcode.run_script_from_command("M83")
+            self.gcode.run_script_from_command(
+                "G1 E-%.1f F%.0f" % (PARK_RETRACT_MM, self.retract_velocity))
+            self.gcode.run_script_from_command(
+                "RESTORE_GCODE_STATE NAME=_box_park_retract MOVE=0")
         self._move_to_pad()
         fan = self.printer.lookup_object("fan", None)
         if fan is None:
@@ -4558,23 +4571,20 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
         self.gcode.run_script_from_command("SAVE_GCODE_STATE NAME=_box_snap_clean")
         try:
             if self.clean_pad_park:
-                # Wipe while the purge tail is still soft, then cool on the
-                # pad: a tail cooled over the wastebin is too hard for the
-                # wiper and curls up onto the nozzle.
+                # Wipe while the purge tail is still soft, then cool with the
+                # tip free over the wastebin: a tail cooled before the wipe
+                # curls up onto the nozzle, ooze pressed on the pad climbs
+                # around the cone.
                 self.gcode.run_script_from_command("M83")
                 self.gcode.run_script_from_command(
                     "G1 E-%.1f F%.0f" % (
                         SNAP_RETRACT_MM, self.retract_velocity))
                 toolhead.wait_moves()
                 self.nozzle_clean()
-                # Fan only once resting on the pad: blowing while crossing
-                # the wiper smears a cooled tail up the nozzle.
-                self._move_to_pad()
                 with self.part_fan_override(
                         self.snap_fan_speed, restore=fan_after):
                     self.gcode.run_script_from_command(
                         "G4 P%d" % self.snap_fan_dwell_ms)
-                self.move_to_wastebin()
                 toolhead.wait_moves()
                 return
             with self.part_fan_override(self.snap_fan_speed, restore=fan_after):
