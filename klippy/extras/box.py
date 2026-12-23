@@ -176,7 +176,7 @@ PARK_RETRACT_MM = 3.0
 # Toolhead moves between the wastebin visits of a filament retry.
 DEFAULT_FILAMENT_RETRY_MOVES = "Y350, X300, Y50, X50"
 
-SNAP_RETRACT_MM = 1.2
+SNAP_RETRACT_MM = 3.0  # PETG keeps oozing through a shorter retract and smears the cone
 
 CUT_SAFE_Z = 2.0
 CUT_LIMIT_VELOCITY = 800

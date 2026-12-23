@@ -28,7 +28,7 @@ SENSOR_POLL = 0.1
 TEMP_TOLERANCE = 2.0
 TEMP_POLL = 0.5
 LONG_TEMP_WAIT = 5.0
-SNAP_RETRACT_MM = 1.2
+SNAP_RETRACT_MM = 3.0  # PETG keeps oozing through a shorter retract and smears the cone
 SERVICE_STATE = "box_change_recovery"
 
 

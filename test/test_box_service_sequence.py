@@ -46,9 +46,9 @@ def test_a_short_prime_still_gets_two_snap_and_clean_cycles():
     engine.box = types.SimpleNamespace(
         flush_clean_snap=lambda fan_after: steps.steps.append("snap"))
     engine._purge_moves(20.0, 300.0, 0, 0)
-    # The first chunk also refills the 1.2 mm snap retract.
+    # The first chunk also refills the 3 mm snap retract.
     assert steps.steps == [
-        "G1 E11.2000 F300.0", "snap", "G1 E10.0000 F300.0", "snap"]
+        "G1 E13.0000 F300.0", "snap", "G1 E10.0000 F300.0", "snap"]
 
 
 def test_heated_unload_cleans_the_nozzle_before_the_heater_goes_off():
@@ -319,7 +319,7 @@ def test_snap_with_pad_wipes_hot_then_cools_over_the_wastebin():
     box.flush_clean_snap(fan_after=0.0)
     # Wiped while soft, then cooled with the tip free over the wastebin.
     assert steps.steps[1:] == [
-        "M83", "G1 E-1.2 F3000", "clean", "fan 1", "G4 P3000",
+        "M83", "G1 E-3.0 F3000", "clean", "fan 1", "G4 P3000",
         "fan 0", "RESTORE_GCODE_STATE NAME=_box_snap_clean MOVE=0"]
 
 
