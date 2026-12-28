@@ -242,6 +242,54 @@ def test_hot_clean_without_retract(config):
     assert lines[-1] == "M106 P0 S0"
 
 
+# --- cold soak ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bed, finished_at, params, minutes",
+    [
+        (21.0, 1000.0, {}, 30),  # cold, last print over an hour ago
+        (21.0, -1, {}, 30),  # cold, no print since Klipper started
+        (21.0, 9000.0, {}, 5),  # last print less than an hour ago
+        (55.0, 1000.0, {}, 5),  # already warm
+        (21.0, 1000.0, {"SOAK_TIME": 0}, 0),  # the slicer decides
+    ],
+)
+def test_cold_machine_soaks_longer(config, bed, finished_at, params, minutes):
+    parser, variables = config
+    variables = dict(variables, heat_soak=5, cold_soak=30)
+    status = printer(variables, "mixed")
+    status["heater_bed"] = {"temperature": bed}
+    status["gcode_macro END_PRINT"] = {"finished_at": finished_at}
+    axis = {"x": 0.0, "y": 0.0}
+    status["toolhead"].update(
+        estimated_print_time=10000.0,
+        axis_minimum=axis,
+        axis_maximum={"x": 300.0, "y": 300.0},
+    )
+    lines = render(parser, "START_PRINT", status, MATERIAL="PETG", **params)
+    assert lines.count("G4 P60000") == minutes
+    if minutes:
+        # The beam soaks over the hot bed, before anything is measured.
+        soak = lines.index("G4 P60000")
+        assert index(lines, "TEMPERATURE_WAIT SENSOR=heater_bed") < lines.index(
+            "G1 X150.0 Y150.0 F12000"
+        )
+        assert lines.index("G1 Z5 F600") < soak
+        assert soak < index(lines, "BED_MESH_CALIBRATE")
+
+
+def test_end_print_records_its_time(config):
+    parser, variables = config
+    status = printer(variables, "mixed")
+    status["toolhead"]["estimated_print_time"] = 1234.5
+    status["box"] = {}
+    assert (
+        "SET_GCODE_VARIABLE MACRO=END_PRINT VARIABLE=finished_at VALUE=1234.5"
+        in render(parser, "END_PRINT", status)
+    )
+
+
 # --- axis twist calibration switch -------------------------------------------
 
 ATC_COMMANDS = (
