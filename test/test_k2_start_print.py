@@ -11,6 +11,7 @@ Cartographer mesh (mixed).
 import ast
 import configparser
 import pathlib
+import re
 
 import jinja2
 import pytest
@@ -242,57 +243,120 @@ def test_hot_clean_without_retract(config):
     assert lines[-1] == "M106 P0 S0"
 
 
-# --- cold soak ----------------------------------------------------------------
+# --- chamber settle -----------------------------------------------------------
+
+
+def settle_status(variables, switch=1):
+    status = printer(variables, "mixed")
+    if switch is not None:
+        status["output_pin chamber_settle"] = {"value": float(switch)}
+    status["toolhead"].update(
+        axis_minimum={"x": 0.0, "y": 0.0}, axis_maximum={"x": 300.0, "y": 300.0}
+    )
+    return status
+
+
+def run_settle(parser, temps, target=0.0, max_minutes=30):
+    """Run the START_PRINT loop on one chamber temperature per minute."""
+    template = ENV.from_string(
+        parser.get("gcode_macro _CHAMBER_SETTLE", "gcode")
+    )
+    state = {"samples": (), "done": 0}
+    minutes = 0
+    for _ in range(max_minutes + 1):
+        chamber = {"temperature": temps[min(minutes, len(temps) - 1)]}
+        text = template.render(
+            printer={"heater_generic chamber_heater": chamber},
+            params={
+                "TARGET": str(target),
+                "MAX_DELTA": "1.0",
+                "MAX": str(max_minutes),
+            },
+            **state,
+        )
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("SET_GCODE_VARIABLE"):
+                name, value = re.fullmatch(
+                    r"\S+ MACRO=\S+ VARIABLE=(\S+) VALUE=(\S+)", line
+                ).groups()
+                state[name] = ast.literal_eval(value)
+            minutes += line == "G4 P60000"
+    assert state["done"] == 1
+    return minutes
+
+
+# Chamber temperatures recorded on the reference printer, one per minute from
+# the moment the bed is hot.
+SETTLED = [30.8, 30.9, 30.8, 30.7, 30.7, 30.8, 30.9]
+COLD_START = [25.6, 26.0, 26.4, 26.8, 26.9, 27.1, 27.5, 27.9, 28.1, 28.1, 28.2]
+COLD_START += [28.4, 28.5, 28.7, 28.8, 29.0, 29.2, 29.4, 29.6, 29.7, 29.6, 29.5]
+COOLING = [37.4, 36.6, 36.0, 35.7, 35.4, 35.2, 35.0, 34.9, 34.7, 34.6, 34.4]
+COOLING += [34.3, 34.2, 34.0, 34.0, 33.8, 33.8, 33.7]
+HEATED = [
+    42.6,
+    44.1,
+    45.1,
+    45.8,
+    46.4,
+    47.2,
+    48.0,
+    48.3,
+    48.9,
+    49.5,
+    49.9,
+    50.0,
+]
+HEATED += [50.6, 50.9, 49.3, 49.9, 50.9, 49.7, 49.2, 50.7, 50.0, 49.0]
 
 
 @pytest.mark.parametrize(
-    "bed, chamber, finished_at, params, minutes",
+    "temps, target, minutes",
     [
-        (21.0, 20.0, 1000.0, {}, 30),  # cold, last print over an hour ago
-        (21.0, 20.0, -1, {}, 30),  # cold, no print since Klipper started
-        (21.0, 30.0, 1000.0, {}, 15),  # the chamber is still half warm
-        (21.0, 38.0, 1000.0, {}, 5),  # warm chamber: only heat_soak
-        (21.0, 20.0, 9000.0, {}, 5),  # last print less than an hour ago
-        (55.0, 20.0, 1000.0, {}, 5),  # bed already warm
-        (21.0, 20.0, 1000.0, {"SOAK_TIME": 0}, 0),  # the slicer decides
+        (SETTLED, 0, 5),
+        (COLD_START, 0, 21),
+        (COOLING, 0, 16),
+        (HEATED, 50, 11),  # chamber heater swinging around its target
+        ([20.0 + i for i in range(40)], 0, 30),  # never steady: the limit
+        ([20.0 + i for i in range(40)], 65, 30),
     ],
 )
-def test_cold_machine_soaks_longer(
-    config, bed, chamber, finished_at, params, minutes
-):
+def test_settle_waits_for_a_steady_chamber(config, temps, target, minutes):
+    parser, _variables = config
+    assert run_settle(parser, temps, target) == minutes
+
+
+@pytest.mark.parametrize(
+    "switch, default, params, runs",
+    [
+        (1, 0, {}, True),
+        (0, 1, {}, False),  # the switch wins over the default
+        (None, 1, {}, True),  # no virtual pin: the default applies
+        (1, 0, {"SOAK_TIME": 0}, False),  # the slicer decides
+    ],
+)
+def test_settle_runs_before_probing(config, switch, default, params, runs):
     parser, variables = config
-    variables = dict(variables, heat_soak=5, cold_soak=30)
-    status = printer(variables, "mixed")
-    status["heater_bed"] = {"temperature": bed}
-    status["heater_generic chamber_heater"] = {"temperature": chamber}
-    status["gcode_macro END_PRINT"] = {"finished_at": finished_at}
-    axis = {"x": 0.0, "y": 0.0}
-    status["toolhead"].update(
-        estimated_print_time=10000.0,
-        axis_minimum=axis,
-        axis_maximum={"x": 300.0, "y": 300.0},
+    variables = dict(variables, chamber_settle=default)
+    lines = render(
+        parser,
+        "START_PRINT",
+        settle_status(variables, switch),
+        BED_TEMP=100,
+        CHAMBER_TEMP=60,
+        MATERIAL="ABS",
+        **params,
     )
-    lines = render(parser, "START_PRINT", status, MATERIAL="PETG", **params)
-    assert lines.count("G4 P60000") == minutes
-    if minutes:
-        # The beam soaks over the hot bed, before anything is measured.
-        soak = lines.index("G4 P60000")
-        assert index(lines, "TEMPERATURE_WAIT SENSOR=heater_bed") < lines.index(
-            "G1 X150.0 Y150.0 F12000"
+    steps = [i for i, s in enumerate(lines) if s.startswith("_CHAMBER_SETTLE")]
+    assert len(steps) == (31 if runs else 0)
+    if runs:
+        assert lines.index("G1 Z5 F600") < steps[0]
+        assert (
+            index(lines, 'TEMPERATURE_WAIT SENSOR="heater_generic chamber')
+            < steps[0]
         )
-        assert lines.index("G1 Z5 F600") < soak
-        assert soak < index(lines, "BED_MESH_CALIBRATE")
-
-
-def test_end_print_records_its_time(config):
-    parser, variables = config
-    status = printer(variables, "mixed")
-    status["toolhead"]["estimated_print_time"] = 1234.5
-    status["box"] = {}
-    assert (
-        "SET_GCODE_VARIABLE MACRO=END_PRINT VARIABLE=finished_at VALUE=1234.5"
-        in render(parser, "END_PRINT", status)
-    )
+        assert steps[-1] < index(lines, "BED_MESH_CALIBRATE")
+        assert steps[-1] < index(lines, "PRTOUCH_HOME")
 
 
 # --- axis twist calibration switch -------------------------------------------
@@ -512,19 +576,20 @@ def test_console_command_moves_the_switch(switch_config):
     assert "calibration at print start: on" in lines[-1]
 
 
+@pytest.mark.parametrize("pin", ["axis_twist_compensation", "chamber_settle"])
 @pytest.mark.parametrize("value, saved", [("1.00", 1), ("0", 0), ("0.0", 0)])
-def test_set_pin_saves_the_switch(switch_config, value, saved):
+def test_set_pin_saves_the_switch(switch_config, pin, value, saved):
     parser, _start, variables = switch_config
     lines = render(
         parser,
         "SET_PIN",
         printer(variables, "cartographer"),
-        PIN="axis_twist_compensation",
+        PIN=pin,
         VALUE=value,
     )
     assert lines == [
         "_SET_PIN_OPENHOST",
-        "SAVE_VARIABLE VARIABLE=axis_twist_compensation VALUE=%d" % saved,
+        "SAVE_VARIABLE VARIABLE=%s VALUE=%d" % (pin, saved),
     ]
 
 
@@ -571,6 +636,25 @@ def test_switch_restored_after_start(switch_config, saved, default, expected):
         )
         == "1"
     )
+
+
+def test_chamber_settle_switch(switch_config):
+    parser, _start, variables = switch_config
+    assert (
+        parser.get("output_pin chamber_settle", "pin")
+        == "virtual_pin:chamber_settle"
+    )
+    template = ENV.from_string(
+        parser.get("delayed_gcode _CHAMBER_SETTLE_SWITCH_RESTORE", "gcode")
+    )
+    for saved, default, expected in (({"chamber_settle": 1}, 0, 1), ({}, 1, 1)):
+        status = printer(
+            dict(variables, chamber_settle=default), "mixed", saved=saved
+        )
+        assert (
+            template.render(printer=status, params={}).strip()
+            == "_SET_PIN_OPENHOST PIN=chamber_settle VALUE=%d" % expected
+        )
 
 
 # --- wrapped command names ----------------------------------------------------
