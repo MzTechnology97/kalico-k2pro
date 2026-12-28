@@ -246,20 +246,25 @@ def test_hot_clean_without_retract(config):
 
 
 @pytest.mark.parametrize(
-    "bed, finished_at, params, minutes",
+    "bed, chamber, finished_at, params, minutes",
     [
-        (21.0, 1000.0, {}, 30),  # cold, last print over an hour ago
-        (21.0, -1, {}, 30),  # cold, no print since Klipper started
-        (21.0, 9000.0, {}, 5),  # last print less than an hour ago
-        (55.0, 1000.0, {}, 5),  # already warm
-        (21.0, 1000.0, {"SOAK_TIME": 0}, 0),  # the slicer decides
+        (21.0, 20.0, 1000.0, {}, 30),  # cold, last print over an hour ago
+        (21.0, 20.0, -1, {}, 30),  # cold, no print since Klipper started
+        (21.0, 30.0, 1000.0, {}, 15),  # the chamber is still half warm
+        (21.0, 38.0, 1000.0, {}, 5),  # warm chamber: only heat_soak
+        (21.0, 20.0, 9000.0, {}, 5),  # last print less than an hour ago
+        (55.0, 20.0, 1000.0, {}, 5),  # bed already warm
+        (21.0, 20.0, 1000.0, {"SOAK_TIME": 0}, 0),  # the slicer decides
     ],
 )
-def test_cold_machine_soaks_longer(config, bed, finished_at, params, minutes):
+def test_cold_machine_soaks_longer(
+    config, bed, chamber, finished_at, params, minutes
+):
     parser, variables = config
     variables = dict(variables, heat_soak=5, cold_soak=30)
     status = printer(variables, "mixed")
     status["heater_bed"] = {"temperature": bed}
+    status["heater_generic chamber_heater"] = {"temperature": chamber}
     status["gcode_macro END_PRINT"] = {"finished_at": finished_at}
     axis = {"x": 0.0, "y": 0.0}
     status["toolhead"].update(
