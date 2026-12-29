@@ -709,7 +709,9 @@ def test_hybrid_mesh_replaces_the_twist_line(switch_config, mode, on):
     )
     hybrid = on and mode == "mixed"
     assert bool(atc_lines(lines)) == (mode != "prtouch" and not hybrid)
-    assert ("BED_MESH_TOUCH_CORRECT SAMPLES=1 HORIZONTAL_MOVE_Z=2" in lines) == bool(hybrid)
+    assert (
+        "BED_MESH_TOUCH_CORRECT SAMPLES=1 HORIZONTAL_MOVE_Z=2" in lines
+    ) == bool(hybrid)
     if hybrid:
         # Scan without a twist map, clean, touch, then set Z for the print.
         assert (
