@@ -124,12 +124,13 @@ def test_hot_clean_runs_before_the_probing_clean(config, mode, home):
     clean = index(lines, "NOZZLE_CLEAN")
     assert hot < wait < clean < index(lines, home)
     bed = index(lines, "TEMPERATURE_WAIT SENSOR=heater_bed")
-    assert bed < hot
+    # The hot clean runs while the bed heats.
+    assert index(lines, "HOME_IF_NEEDED") < hot < bed < wait
     if mode == "prtouch":
         # PRTouch probes the mesh with the nozzle: clean before the mesh.
         assert clean < index(lines, "BED_MESH_CALIBRATE")
     else:
-        assert index(lines, "BED_MESH_CALIBRATE") < hot
+        assert index(lines, "BED_MESH_CALIBRATE") < clean
 
 
 @pytest.mark.parametrize("flow_exponent, reset", [(0.76, True), (0.0, False)])
@@ -256,22 +257,32 @@ def settle_status(variables, switch=1):
     return status
 
 
-def run_settle(parser, temps, target=0.0, max_minutes=30):
-    """Run the START_PRINT loop on one chamber temperature per minute."""
+def run_settle(parser, temps, target=0.0, max_minutes=30, head_start=()):
+    """Run the START_PRINT loop on one chamber temperature per minute.
+
+    head_start: minutes of the WAIT=0 samples taken during the hot clean.
+    """
     template = ENV.from_string(
         parser.get("gcode_macro _CHAMBER_SETTLE", "gcode")
     )
     state = {"samples": (), "done": 0}
     minutes = 0
-    for _ in range(max_minutes + 1):
-        chamber = {"temperature": temps[min(minutes, len(temps) - 1)]}
+    loop = [None] * (2 * max_minutes + 1)
+    for early in [*head_start, *loop]:
+        minutes = minutes if early is None else early
+        chamber = {"temperature": temps[min(int(minutes), len(temps) - 1)]}
+        params = {
+            "TARGET": str(target),
+            "MAX_DELTA": "1.0",
+            "MAX": str(max_minutes),
+        }
         text = template.render(
-            printer={"heater_generic chamber_heater": chamber},
-            params={
-                "TARGET": str(target),
-                "MAX_DELTA": "1.0",
-                "MAX": str(max_minutes),
+            printer={
+                "heater_generic chamber_heater": chamber,
+                "heater_bed": {"temperature": 60.0, "target": 60.0},
+                "toolhead": {"estimated_print_time": 1000.0 + minutes * 60},
             },
+            params=params if early is None else {"WAIT": "0"},
             **state,
         )
         for line in text.splitlines():
@@ -281,7 +292,7 @@ def run_settle(parser, temps, target=0.0, max_minutes=30):
                     r"\S+ MACRO=\S+ VARIABLE=(\S+) VALUE=(\S+)", line
                 ).groups()
                 state[name] = ast.literal_eval(value)
-            minutes += line == "G4 P60000"
+            minutes += 0.5 * (line == "G4 P30000")
     assert state["done"] == 1
     return minutes
 
@@ -326,6 +337,29 @@ def test_settle_waits_for_a_steady_chamber(config, temps, target, minutes):
     assert run_settle(parser, temps, target) == minutes
 
 
+def test_settle_counts_the_time_of_the_hot_clean(config):
+    parser, _variables = config
+    assert run_settle(parser, SETTLED, head_start=(0, 1, 2)) == 5
+    # Three minutes in the hot clean, two left: not five more.
+    assert run_settle(parser, [30.0], head_start=(0, 3)) == 5
+    # A chamber that moved during the clean still has to settle.
+    moving = [38.0, 37.0, 36.0, 35.0]
+    assert run_settle(parser, moving, head_start=(0, 1, 2, 3)) == 8
+
+
+def test_settle_ignores_a_cold_bed(config):
+    parser, _variables = config
+    text = ENV.from_string(
+        parser.get("gcode_macro _CHAMBER_SETTLE", "gcode")
+    ).render(
+        printer={"heater_bed": {"temperature": 40.0, "target": 60.0}},
+        params={"WAIT": "0"},
+        samples=(),
+        done=0,
+    )
+    assert not text.strip()
+
+
 @pytest.mark.parametrize(
     "switch, default, params, runs",
     [
@@ -348,7 +382,7 @@ def test_settle_runs_before_probing(config, switch, default, params, runs):
         **params,
     )
     steps = [i for i, s in enumerate(lines) if s.startswith("_CHAMBER_SETTLE")]
-    assert len(steps) == (31 if runs else 0)
+    assert len(steps) == (61 if runs else 0)
     if runs:
         assert lines.index("G1 Z5 F600") < steps[0]
         assert (
@@ -675,7 +709,7 @@ def test_hybrid_mesh_replaces_the_twist_line(switch_config, mode, on):
     )
     hybrid = on and mode == "mixed"
     assert bool(atc_lines(lines)) == (mode != "prtouch" and not hybrid)
-    assert ("BED_MESH_TOUCH_CORRECT SAMPLES=1" in lines) == bool(hybrid)
+    assert ("BED_MESH_TOUCH_CORRECT SAMPLES=1 HORIZONTAL_MOVE_Z=2" in lines) == bool(hybrid)
     if hybrid:
         # Scan without a twist map, clean, touch, then set Z for the print.
         assert (
