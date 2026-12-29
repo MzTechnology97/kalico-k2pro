@@ -209,8 +209,8 @@ def test_contacts_correct_the_scanned_mesh(reference, contacts):
     assert mesh.get_profile_name() == "adaptive"
     run_max = max(
         abs(mesh.calc_z(x, y) - (base.bed(x, y) - zero))
-        for x in axis
-        for y in axis
+        for x in axis[1:-1]
+        for y in axis[1:-1]
     )
     # 3x3 contacts leave part of the cubic error, also at the zero reference
     assert run_max < 0.015
@@ -221,9 +221,11 @@ def test_four_contacts_per_axis_remove_a_cubic_error():
     printer, nozzle, scan, axis, zero = touch_setup()
     run(printer, "BED_MESH_TOUCH_CORRECT", GRID_SPACING="20")
     assert len(nozzle.measured) == 16
+    assert min(nozzle.measured) == (30.0, 30.0)  # 10 mm inside the mesh
+    assert max(nozzle.measured) == (130.0, 130.0)
     mesh = printer.active[-1]
-    for x in axis:
-        for y in axis:
+    for x in axis[1:-1]:
+        for y in axis[1:-1]:
             assert mesh.calc_z(x, y) == pytest.approx(
                 base.bed(x, y) - zero, abs=0.0005
             )
@@ -231,7 +233,7 @@ def test_four_contacts_per_axis_remove_a_cubic_error():
 
 def test_a_bad_contact_or_a_failed_probe_keeps_the_scan():
     printer, nozzle, scan, _axis, _zero = touch_setup()
-    nozzle.bias = lambda x, y: 0.3 if x == y == 20.0 else 0.0
+    nozzle.bias = lambda x, y: 0.3 if x == y == 30.0 else 0.0
     with pytest.raises(CommandError, match="off the scan"):
         run(printer, "BED_MESH_TOUCH_CORRECT")
     assert printer.active[-1] is scan

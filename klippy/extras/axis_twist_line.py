@@ -17,6 +17,7 @@ from . import axis_twist_compensation as twist
 
 MIN_SAMPLES = 2
 LINE_HALF_WIDTH = 1.0  # the map clamps outside it, so any width works
+EDGE = 10.0  # mm of mesh margin around the parts, not worth a contact
 MAX_CORRECTION = 0.15  # mm from the median: more is dirt or a bad contact
 LAYOUT_PARAMS = ("AXIS", "START", "END", "LINE", "SAMPLE_COUNT")
 
@@ -92,6 +93,8 @@ class TouchPass(twist.Calibration):
 
 
 def _touch_axis(low, high, spacing, most):
+    edge = min(EDGE, (high - low) / 4)
+    low, high = low + edge, high - edge
     count = min(max(math.ceil((high - low) / spacing) + 1, 3), most)
     return [low + i * (high - low) / (count - 1) for i in range(count)]
 
@@ -248,7 +251,8 @@ class AxisTwistLine:
         # The mesh is zero where the nozzle homes Z. A small print's mesh may
         # not reach that point: then touch it too.
         outside = not (
-            xs[0] <= reference[0] <= xs[-1] and ys[0] <= reference[1] <= ys[-1]
+            params["min_x"] <= reference[0] <= params["max_x"]
+            and params["min_y"] <= reference[1] <= params["max_y"]
         )
         extra = [tuple(reference)] * 3 if outside else []
         layout = SimpleNamespace(points=points + extra)
@@ -288,8 +292,13 @@ class AxisTwistLine:
                 "clean the nozzle and the plate" % max(-low, high)
             )
         params = scan.get_mesh_params()
+        # Outside the contacts the correction keeps its value at their edge.
         grid = dict(
             params,
+            min_x=xs[0],
+            max_x=xs[-1],
+            min_y=ys[0],
+            max_y=ys[-1],
             x_count=len(xs),
             y_count=len(ys),
             mesh_x_pps=9,
