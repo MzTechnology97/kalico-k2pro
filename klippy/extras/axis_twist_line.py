@@ -5,11 +5,19 @@
 # measures one line with the same two-pass calibration and stores it as a map
 # that is constant across the other axis.
 #
+# BED_MESH_TOUCH_CORRECT is the two-axis version for a print start: a coarse
+# grid of nozzle contacts corrects the active, densely scanned bed mesh.
+#
 # This file may be distributed under the terms of the GNU GPLv3 license.
+import math
+import statistics
+from types import SimpleNamespace
+
 from . import axis_twist_compensation as twist
 
 MIN_SAMPLES = 2
 LINE_HALF_WIDTH = 1.0  # the map clamps outside it, so any width works
+MAX_CORRECTION = 0.15  # mm from the median: more is dirt or a bad contact
 LAYOUT_PARAMS = ("AXIS", "START", "END", "LINE", "SAMPLE_COUNT")
 
 
@@ -74,6 +82,20 @@ class LineCalibration(twist.Calibration):
         self.previous_mesh = None
 
 
+class TouchPass(twist.Calibration):
+    """One measuring pass with the travel settings of [bed_mesh]."""
+
+    def __init__(self, config):
+        self.printer = config.get_printer()
+        self.config = config.getsection("bed_mesh")
+        self.helper = None
+
+
+def _touch_axis(low, high, spacing, most):
+    count = min(max(math.ceil((high - low) / spacing) + 1, 3), most)
+    return [low + i * (high - low) / (count - 1) for i in range(count)]
+
+
 class AxisTwistLine:
     """Created by axis_twist_compensation.load_config for its manager."""
 
@@ -91,6 +113,11 @@ class AxisTwistLine:
             "AXIS_TWIST_COMPENSATION_CLEAR",
             self.cmd_CLEAR,
             desc="Drop the active twist compensation map of one or all probes",
+        )
+        gcode.register_command(
+            "BED_MESH_TOUCH_CORRECT",
+            self.cmd_TOUCH_CORRECT,
+            desc="Correct the active bed mesh with a coarse grid of contacts",
         )
         self.printer.register_event_handler(
             "klippy:connect", self._handle_connect
@@ -191,3 +218,97 @@ class AxisTwistLine:
         for probe_name, compensation in self.manager.maps.items():
             if name is None or name == probe_name:
                 compensation.mesh = None
+
+    def cmd_TOUCH_CORRECT(self, gcmd):
+        spacing = gcmd.get_float("GRID_SPACING", 70.0, above=0.0)
+        most = gcmd.get_int("GRID_MAX", 4, minval=3, maxval=6)
+        bed_mesh = self.printer.lookup_object("bed_mesh", None)
+        scan = bed_mesh.get_mesh() if bed_mesh is not None else None
+        if scan is None:
+            raise gcmd.error("BED_MESH_TOUCH_CORRECT: no active bed mesh")
+        reference = bed_mesh.bmc.zero_ref_pos
+        if reference is None:
+            raise gcmd.error(
+                "BED_MESH_TOUCH_CORRECT needs zero_reference_position in "
+                "[bed_mesh]"
+            )
+        selected = self.probe_list.get_command_probe(gcmd)
+        if any(selected.get_offsets()[:2]):
+            raise gcmd.error(
+                "BED_MESH_TOUCH_CORRECT needs a probe at the nozzle"
+            )
+        params = scan.get_mesh_params()
+        xs = _touch_axis(params["min_x"], params["max_x"], spacing, most)
+        ys = _touch_axis(params["min_y"], params["max_y"], spacing, most)
+        points = [
+            (x, y)
+            for row, y in enumerate(ys)
+            for x in (xs[::-1] if row % 2 else xs)
+        ]
+        # The mesh is zero where the nozzle homes Z. A small print's mesh may
+        # not reach that point: then touch it too.
+        outside = not (
+            xs[0] <= reference[0] <= xs[-1] and ys[0] <= reference[1] <= ys[-1]
+        )
+        extra = [tuple(reference)] * 3 if outside else []
+        layout = SimpleNamespace(points=points + extra)
+        touches = TouchPass(self.manager.config)
+        bed_mesh.set_mesh(None)
+        try:
+            heights = touches.get_values(
+                gcmd, touches.measure_mesh(gcmd, selected, layout), layout
+            )
+            mesh, low, high = self._correct(
+                gcmd, scan, xs, ys, dict(zip(points, heights))
+            )
+            if outside:
+                zero = statistics.median(heights[len(points) :])
+            else:
+                zero = mesh.calc_z(*reference)
+            mesh.build_mesh(
+                [[z - zero for z in row] for row in mesh.get_probed_matrix()]
+            )
+        except Exception:
+            bed_mesh.set_mesh(scan)
+            raise
+        bed_mesh.set_mesh(mesh)
+        gcmd.respond_info(
+            "Bed mesh corrected with %d nozzle contacts: %+.3f to %+.3f mm"
+            % (len(points), low, high)
+        )
+
+    def _correct(self, gcmd, scan, xs, ys, heights):
+        rows = [[heights[(x, y)] - scan.calc_z(x, y) for x in xs] for y in ys]
+        middle = statistics.median(z for row in rows for z in row)
+        low = min(map(min, rows)) - middle
+        high = max(map(max, rows)) - middle
+        if max(-low, high) > MAX_CORRECTION:
+            raise gcmd.error(
+                "BED_MESH_TOUCH_CORRECT: a contact is %.3f mm off the scan; "
+                "clean the nozzle and the plate" % max(-low, high)
+            )
+        params = scan.get_mesh_params()
+        grid = dict(
+            params,
+            x_count=len(xs),
+            y_count=len(ys),
+            mesh_x_pps=9,
+            mesh_y_pps=9,
+            algo="lagrange",
+        )
+        name = scan.get_profile_name()
+        build = twist.CompensationMesh.build
+        correction = build(grid, rows, name, gcmd.error)
+        step_x = (params["max_x"] - params["min_x"]) / (params["x_count"] - 1)
+        step_y = (params["max_y"] - params["min_y"]) / (params["y_count"] - 1)
+        matrix = [
+            [
+                z
+                + correction.calc_z(
+                    params["min_x"] + i * step_x, params["min_y"] + j * step_y
+                )
+                for i, z in enumerate(row)
+            ]
+            for j, row in enumerate(scan.get_probed_matrix())
+        ]
+        return build(params, matrix, name, gcmd.error), low, high

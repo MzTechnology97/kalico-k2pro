@@ -576,7 +576,9 @@ def test_console_command_moves_the_switch(switch_config):
     assert "calibration at print start: on" in lines[-1]
 
 
-@pytest.mark.parametrize("pin", ["axis_twist_compensation", "chamber_settle"])
+@pytest.mark.parametrize(
+    "pin", ["axis_twist_compensation", "chamber_settle", "hybrid_mesh"]
+)
 @pytest.mark.parametrize("value, saved", [("1.00", 1), ("0", 0), ("0.0", 0)])
 def test_set_pin_saves_the_switch(switch_config, pin, value, saved):
     parser, _start, variables = switch_config
@@ -655,6 +657,45 @@ def test_chamber_settle_switch(switch_config):
             template.render(printer=status, params={}).strip()
             == "_SET_PIN_OPENHOST PIN=chamber_settle VALUE=%d" % expected
         )
+
+
+@pytest.mark.parametrize("on", [0, 1])
+@pytest.mark.parametrize("mode", ["prtouch", "cartographer", "mixed"])
+def test_hybrid_mesh_replaces_the_twist_line(switch_config, mode, on):
+    parser, start, variables = switch_config
+    assert (
+        parser.get("output_pin hybrid_mesh", "pin") == "virtual_pin:hybrid_mesh"
+    )
+    status = printer(variables, mode, saved={"hybrid_mesh": 1 - on}, switch=1)
+    if mode != "prtouch":
+        status["cartographer"] = {}
+    status["output_pin hybrid_mesh"] = {"value": float(on)}
+    lines = render(
+        start, "START_PRINT", status, EXTRUDER_TEMP=250, MATERIAL="PETG"
+    )
+    hybrid = on and mode == "mixed"
+    assert bool(atc_lines(lines)) == (mode != "prtouch" and not hybrid)
+    assert ("BED_MESH_TOUCH_CORRECT SAMPLES=1" in lines) == bool(hybrid)
+    if hybrid:
+        # Scan without a twist map, clean, touch, then set Z for the print.
+        assert (
+            index(lines, "AXIS_TWIST_COMPENSATION_CLEAR")
+            < index(lines, "BED_MESH_CALIBRATE")
+            < index(lines, "BED_MESH_TOUCH_CORRECT")
+            < index(lines, "PRTOUCH_HOME")
+        )
+        assert index(lines, "NOZZLE_CLEAN") < index(
+            lines, "BED_MESH_TOUCH_CORRECT"
+        )
+
+
+@pytest.mark.parametrize("saved, value", [({"hybrid_mesh": 1}, 1), ({}, 0)])
+def test_hybrid_mesh_switch_is_restored(switch_config, saved, value):
+    parser, _start, variables = switch_config
+    lines = ENV.from_string(
+        parser.get("delayed_gcode _HYBRID_MESH_SWITCH_RESTORE", "gcode")
+    ).render(printer=printer(variables, "mixed", saved=saved), params={})
+    assert lines.strip() == "_SET_PIN_OPENHOST PIN=hybrid_mesh VALUE=%d" % value
 
 
 # --- wrapped command names ----------------------------------------------------
