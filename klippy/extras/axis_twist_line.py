@@ -248,14 +248,10 @@ class AxisTwistLine:
             for row, y in enumerate(ys)
             for x in (xs[::-1] if row % 2 else xs)
         ]
-        # The mesh is zero where the nozzle homes Z. A small print's mesh may
-        # not reach that point: then touch it too.
-        outside = not (
-            params["min_x"] <= reference[0] <= params["max_x"]
-            and params["min_y"] <= reference[1] <= params["max_y"]
-        )
-        extra = [tuple(reference)] * 3 if outside else []
-        layout = SimpleNamespace(points=points + extra)
+        # The mesh is zero where the nozzle homes Z. Touch that point too: the
+        # smoothed correction is a few microns off there, which would raise or
+        # lower the whole first layer, and a small mesh may not reach it.
+        layout = SimpleNamespace(points=points + [tuple(reference)] * 3)
         touches = TouchPass(self.manager.config)
         bed_mesh.set_mesh(None)
         try:
@@ -265,10 +261,7 @@ class AxisTwistLine:
             mesh, low, high = self._correct(
                 gcmd, scan, xs, ys, dict(zip(points, heights))
             )
-            if outside:
-                zero = statistics.median(heights[len(points) :])
-            else:
-                zero = mesh.calc_z(*reference)
+            zero = statistics.median(heights[len(points) :])
             mesh.build_mesh(
                 [[z - zero for z in row] for row in mesh.get_probed_matrix()]
             )
@@ -278,7 +271,7 @@ class AxisTwistLine:
         bed_mesh.set_mesh(mesh)
         gcmd.respond_info(
             "Bed mesh corrected with %d nozzle contacts: %+.3f to %+.3f mm"
-            % (len(points), low, high)
+            % (len(heights), low, high)
         )
 
     def _correct(self, gcmd, scan, xs, ys, heights):

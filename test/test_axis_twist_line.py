@@ -198,7 +198,7 @@ def touch_setup(reference=(60.0, 60.0), low=20.0, high=140.0):
 
 
 @pytest.mark.parametrize(
-    "reference, contacts", [((60.0, 60.0), 9), ((180.0, 150.0), 12)]
+    "reference, contacts", [((60.0, 60.0), 12), ((180.0, 150.0), 12)]
 )
 def test_contacts_correct_the_scanned_mesh(reference, contacts):
     printer, nozzle, scan, axis, zero = touch_setup(reference)
@@ -212,15 +212,15 @@ def test_contacts_correct_the_scanned_mesh(reference, contacts):
         for x in axis[1:-1]
         for y in axis[1:-1]
     )
-    # 3x3 contacts leave part of the cubic error, also at the zero reference
-    assert run_max < 0.015
+    # 3x3 contacts leave part of the cubic error
+    assert run_max < 0.01
     assert scan.calc_z(140.0, 140.0) - (base.bed(140.0, 140.0) - zero) > 0.04
 
 
 def test_four_contacts_per_axis_remove_a_cubic_error():
     printer, nozzle, scan, axis, zero = touch_setup()
     run(printer, "BED_MESH_TOUCH_CORRECT", GRID_SPACING="20")
-    assert len(nozzle.measured) == 16
+    assert len(nozzle.measured) == 19
     assert min(nozzle.measured) == (30.0, 30.0)  # 10 mm inside the mesh
     assert max(nozzle.measured) == (130.0, 130.0)
     mesh = printer.active[-1]
