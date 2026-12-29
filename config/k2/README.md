@@ -118,7 +118,7 @@ PRTouch homes Z. The official Cartographer3D plugin adds the Cartographer ([K2-O
 
 Two more switches of `openhost_controls.cfg`, both off until they are switched on in Mainsail and kept across restarts:
 
-- **Chamber Settle** waits, with the head over the bed, until the chamber temperature stays within 0.5 °C for 5 minutes, at most `variable_chamber_settle_max` (30) minutes. The time of the hot clean counts when the bed is already hot. `SOAK_TIME=` from the slicer replaces it;
+- **Heat Soak Auto** waits, with the head over the bed, until the chamber temperature stays within 0.5 °C for 5 minutes, at most `variable_heat_soak_auto_max` (30) minutes. The time of the hot clean counts when the bed is already hot. `SOAK_TIME=` from the slicer replaces it;
 - **Hybrid Mesh** corrects the Cartographer scan with a few nozzle contacts in place of the axis twist line, see [Hybrid mesh](../../docs/K2_PRO_OPENHOST.md#hybrid-mesh).
 
 The axis twist calibration at print start measures one line in X over the print area (`AXIS_TWIST_COMPENSATION_LINE`, see [Axis twist compensation](../../docs/K2_PRO_OPENHOST.md#axis-twist-compensation)). It is switched from Mainsail with the **Axis Twist Compensation** switch (`openhost_controls.cfg`: a `virtual_pin:axis_twist_compensation` output pin, needs [klipper-virtual-pins](https://github.com/pedrolamas/klipper-virtual-pins) linked into `klippy/extras`), or from the console with `START_PRINT_ATC ENABLE=1` or `ENABLE=0`; `START_PRINT_ATC` alone shows it. Every change is saved in `save_variables` (`~/printer_data/config/k2_start_print_variables.cfg`) and the switch is restored to its last state one second after each Klipper start. Without `openhost_controls.cfg` the console command still works with the saved value.

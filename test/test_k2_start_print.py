@@ -250,7 +250,7 @@ def test_hot_clean_without_retract(config):
 def settle_status(variables, switch=1):
     status = printer(variables, "mixed")
     if switch is not None:
-        status["output_pin chamber_settle"] = {"value": float(switch)}
+        status["output_pin heat_soak_auto"] = {"value": float(switch)}
     status["toolhead"].update(
         axis_minimum={"x": 0.0, "y": 0.0}, axis_maximum={"x": 300.0, "y": 300.0}
     )
@@ -263,7 +263,7 @@ def run_settle(parser, temps, target=0.0, max_minutes=30, head_start=()):
     head_start: minutes of the WAIT=0 samples taken during the hot clean.
     """
     template = ENV.from_string(
-        parser.get("gcode_macro _CHAMBER_SETTLE", "gcode")
+        parser.get("gcode_macro _HEAT_SOAK_AUTO", "gcode")
     )
     state = {"samples": (), "done": 0}
     minutes = 0
@@ -350,7 +350,7 @@ def test_settle_counts_the_time_of_the_hot_clean(config):
 def test_settle_ignores_a_cold_bed(config):
     parser, _variables = config
     text = ENV.from_string(
-        parser.get("gcode_macro _CHAMBER_SETTLE", "gcode")
+        parser.get("gcode_macro _HEAT_SOAK_AUTO", "gcode")
     ).render(
         printer={"heater_bed": {"temperature": 40.0, "target": 60.0}},
         params={"WAIT": "0"},
@@ -371,7 +371,7 @@ def test_settle_ignores_a_cold_bed(config):
 )
 def test_settle_runs_before_probing(config, switch, default, params, runs):
     parser, variables = config
-    variables = dict(variables, chamber_settle=default)
+    variables = dict(variables, heat_soak_auto=default)
     lines = render(
         parser,
         "START_PRINT",
@@ -381,7 +381,7 @@ def test_settle_runs_before_probing(config, switch, default, params, runs):
         MATERIAL="ABS",
         **params,
     )
-    steps = [i for i, s in enumerate(lines) if s.startswith("_CHAMBER_SETTLE")]
+    steps = [i for i, s in enumerate(lines) if s.startswith("_HEAT_SOAK_AUTO")]
     assert len(steps) == (61 if runs else 0)
     if runs:
         assert lines.index("G1 Z5 F600") < steps[0]
@@ -611,7 +611,7 @@ def test_console_command_moves_the_switch(switch_config):
 
 
 @pytest.mark.parametrize(
-    "pin", ["axis_twist_compensation", "chamber_settle", "hybrid_mesh"]
+    "pin", ["axis_twist_compensation", "heat_soak_auto", "hybrid_mesh"]
 )
 @pytest.mark.parametrize("value, saved", [("1.00", 1), ("0", 0), ("0.0", 0)])
 def test_set_pin_saves_the_switch(switch_config, pin, value, saved):
@@ -674,22 +674,22 @@ def test_switch_restored_after_start(switch_config, saved, default, expected):
     )
 
 
-def test_chamber_settle_switch(switch_config):
+def test_heat_soak_auto_switch(switch_config):
     parser, _start, variables = switch_config
     assert (
-        parser.get("output_pin chamber_settle", "pin")
-        == "virtual_pin:chamber_settle"
+        parser.get("output_pin heat_soak_auto", "pin")
+        == "virtual_pin:heat_soak_auto"
     )
     template = ENV.from_string(
-        parser.get("delayed_gcode _CHAMBER_SETTLE_SWITCH_RESTORE", "gcode")
+        parser.get("delayed_gcode _HEAT_SOAK_AUTO_SWITCH_RESTORE", "gcode")
     )
-    for saved, default, expected in (({"chamber_settle": 1}, 0, 1), ({}, 1, 1)):
+    for saved, default, expected in (({"heat_soak_auto": 1}, 0, 1), ({}, 1, 1)):
         status = printer(
-            dict(variables, chamber_settle=default), "mixed", saved=saved
+            dict(variables, heat_soak_auto=default), "mixed", saved=saved
         )
         assert (
             template.render(printer=status, params={}).strip()
-            == "_SET_PIN_OPENHOST PIN=chamber_settle VALUE=%d" % expected
+            == "_SET_PIN_OPENHOST PIN=heat_soak_auto VALUE=%d" % expected
         )
 
 
