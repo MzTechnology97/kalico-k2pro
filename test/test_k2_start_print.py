@@ -611,7 +611,13 @@ def test_console_command_moves_the_switch(switch_config):
 
 
 @pytest.mark.parametrize(
-    "pin", ["axis_twist_compensation", "heat_soak_auto", "hybrid_mesh"]
+    "pin",
+    [
+        "axis_twist_compensation",
+        "heat_soak_auto",
+        "hybrid_mesh",
+        "first_layer_tracking",
+    ],
 )
 @pytest.mark.parametrize("value, saved", [("1.00", 1), ("0", 0), ("0.0", 0)])
 def test_set_pin_saves_the_switch(switch_config, pin, value, saved):
@@ -725,13 +731,42 @@ def test_hybrid_mesh_replaces_the_twist_line(switch_config, mode, on):
         )
 
 
-@pytest.mark.parametrize("saved, value", [({"hybrid_mesh": 1}, 1), ({}, 0)])
-def test_hybrid_mesh_switch_is_restored(switch_config, saved, value):
+@pytest.mark.parametrize("pin", ["hybrid_mesh", "first_layer_tracking"])
+@pytest.mark.parametrize("value", [0, 1])
+def test_switch_is_restored(switch_config, pin, value):
     parser, _start, variables = switch_config
+    saved = {pin: 1} if value else {}
     lines = ENV.from_string(
-        parser.get("delayed_gcode _HYBRID_MESH_SWITCH_RESTORE", "gcode")
+        parser.get("delayed_gcode _%s_SWITCH_RESTORE" % pin.upper(), "gcode")
     ).render(printer=printer(variables, "mixed", saved=saved), params={})
-    assert lines.strip() == "_SET_PIN_OPENHOST PIN=hybrid_mesh VALUE=%d" % value
+    assert lines.strip() == "_SET_PIN_OPENHOST PIN=%s VALUE=%d" % (pin, value)
+
+
+@pytest.mark.parametrize("on", [0, 1])
+@pytest.mark.parametrize("module", [False, True])
+def test_first_layer_tracking_starts_after_the_z_zero(
+    switch_config, module, on
+):
+    _parser, start, variables = switch_config
+    status = printer(variables, "mixed", saved={}, switch=0)
+    status["cartographer"] = {}
+    status["output_pin first_layer_tracking"] = {"value": float(on)}
+    if module:
+        status["first_layer_tracking"] = {"state": "off"}
+    lines = render(
+        start, "START_PRINT", status, EXTRUDER_TEMP=250, MATERIAL="PETG"
+    )
+    track = "FIRST_LAYER_TRACK ACTION=START"
+    assert (track in lines) == bool(on and module)
+    if track in lines:
+        assert (
+            index(lines, "PRTOUCH_HOME")
+            < index(lines, track)
+            < index(lines, "M104 S250")
+        )
+    # the end of any print releases the scanner
+    lines = render(start, "_RESET_PRINT_STATE", status)
+    assert ("FIRST_LAYER_TRACK ACTION=STOP" in lines) == module
 
 
 # --- wrapped command names ----------------------------------------------------

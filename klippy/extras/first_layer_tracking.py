@@ -25,6 +25,10 @@ IDLE_STOP = 600.0  # s without first layer readings: a pause fits in
 MAX_WINDOW_STEP = 0.01  # mm: the frame never moves this fast
 
 
+class Skip(Exception):
+    """This print cannot be tracked; it can still be printed."""
+
+
 def _bilinear(xs, ys, grid, x, y):
     def locate(values, value):
         if len(values) == 1:
@@ -140,7 +144,7 @@ class FirstLayerTracking:
         y0 = params["min_y"] + max(0.0, -self.y_offset) + EDGE
         y1 = params["max_y"] - max(0.0, self.y_offset) - EDGE
         if x1 - x0 < 20.0 or y1 <= y0:
-            raise self.gcode.error("FIRST_LAYER_TRACK: the mesh is too small")
+            raise Skip("the mesh is too small")
         count = 1 + math.ceil((y1 - y0) / LINE_SPACING)
         ys = [y0 + i * (y1 - y0) / (count - 1) for i in range(count)]
         readings = []
@@ -179,9 +183,9 @@ class FirstLayerTracking:
                     if abs(r[1] - y) < 1.0 and abs(r[0] - x) <= width / 2.0
                 ]
                 if len(values) < BIN_SAMPLES:
-                    raise self.gcode.error(
-                        "FIRST_LAYER_TRACK: only %d scanner readings near"
-                        " X%.0f Y%.0f" % (len(values), x, y)
+                    raise Skip(
+                        "only %d scanner readings near X%.0f Y%.0f"
+                        % (len(values), x, y)
                     )
                 row.append(statistics.median(values))
             grid.append(row)
@@ -267,6 +271,10 @@ class FirstLayerTracking:
         self._open()
         try:
             self.reference = self._measure_reference()
+        except Skip as reason:
+            self._close()
+            gcmd.respond_info("First layer tracking skipped: %s" % reason)
+            return
         except Exception:
             self._close()
             raise

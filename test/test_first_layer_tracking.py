@@ -109,7 +109,10 @@ class Rig:
     def run(self, **params):
         self.command(
             SimpleNamespace(
-                get=params.get, get_int=params.get, error=RuntimeError
+                get=params.get,
+                get_int=params.get,
+                error=RuntimeError,
+                respond_info=self.info.append,
             )
         )
 
@@ -152,7 +155,7 @@ def test_stops_after_the_first_layer_and_releases_the_scanner():
     rig.run(ACTION="START")
     rig.print_window()
     rig.rise = 0.05  # the second layer must not be corrected
-    for _ in range(5):
+    for _ in range(21):
         last = rig.print_window(height=0.36)
     assert last == rig.NEVER
     assert rig.adjusts == []
@@ -171,6 +174,14 @@ def test_waits_for_the_first_layer_and_reports_only_on_request():
     assert rig.track.drift == pytest.approx(0.02, abs=1e-4)
     rig.run(ACTION="STOP")
     assert rig.sessions == 0
+
+
+def test_a_part_too_small_for_the_scanner_still_prints(monkeypatch):
+    monkeypatch.setitem(PARAMS, "max_y", 55.0)
+    rig = Rig()
+    rig.run(ACTION="START")
+    assert rig.info == ["First layer tracking skipped: the mesh is too small"]
+    assert rig.track.state == "off" and rig.sessions == 0
 
 
 def test_missing_scanner_or_mesh_is_a_clear_error():
