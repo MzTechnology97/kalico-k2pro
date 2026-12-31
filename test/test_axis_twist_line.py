@@ -1,6 +1,7 @@
 """Line calibration on top of Kalico's mesh-based axis twist compensation."""
 
 import configparser
+from types import SimpleNamespace
 
 import pytest
 import test_axis_twist_compensation as base
@@ -152,6 +153,99 @@ def test_configured_reference_probe_is_the_default():
     manager(printer, {**LINE, "reference_probe": "reference"})
     run(printer, PROBE="target")
     assert len(reference.measured) == 5
+
+
+def touch_setup(reference=(60.0, 60.0), low=20.0, high=140.0):
+    """A dense scan with a tilt error, and a nozzle probe that sees the bed."""
+    printer, nozzle, _scan_probe = nozzle_setup()
+    printer.objects["manual_probe"] = SimpleNamespace(
+        verify_no_manual_probe=lambda: None
+    )
+    twists = manager(printer, {})
+    twists.config.fileconfig.read_dict({"bed_mesh": {"speed": "200"}})
+    count = 13
+    params = {
+        "min_x": low,
+        "max_x": high,
+        "min_y": low,
+        "max_y": high,
+        "x_count": count,
+        "y_count": count,
+        "mesh_x_pps": 0,
+        "mesh_y_pps": 0,
+        "algo": "bicubic",
+        "tension": 0.2,
+    }
+    axis = [low + i * (high - low) / (count - 1) for i in range(count)]
+
+    def error(x, y):
+        return 0.02 * ((x - 80) / 60) ** 3 + 0.03 * ((y - 80) / 60) ** 2
+
+    zero = base.bed(*reference)
+    scan = twist.CompensationMesh.build(
+        params,
+        [[base.bed(x, y) - zero + error(x, y) for x in axis] for y in axis],
+        "adaptive",
+        CommandError,
+    )
+    printer.active = [scan]
+    printer.objects["bed_mesh"] = SimpleNamespace(
+        get_mesh=lambda: printer.active[-1],
+        set_mesh=printer.active.append,
+        bmc=SimpleNamespace(zero_ref_pos=reference),
+    )
+    return printer, nozzle, scan, axis, zero
+
+
+@pytest.mark.parametrize(
+    "reference, contacts", [((60.0, 60.0), 12), ((180.0, 150.0), 12)]
+)
+def test_contacts_correct_the_scanned_mesh(reference, contacts):
+    printer, nozzle, scan, axis, zero = touch_setup(reference)
+    run(printer, "BED_MESH_TOUCH_CORRECT", SAMPLES="1", GRID_SPACING="60")
+    assert len(nozzle.measured) == contacts
+    assert printer.active[1] is None  # measured without a mesh
+    mesh = printer.active[-1]
+    assert mesh.get_profile_name() == "adaptive"
+    run_max = max(
+        abs(mesh.calc_z(x, y) - (base.bed(x, y) - zero))
+        for x in axis[1:-1]
+        for y in axis[1:-1]
+    )
+    # 3x3 contacts leave part of the cubic error
+    assert run_max < 0.01
+    assert scan.calc_z(140.0, 140.0) - (base.bed(140.0, 140.0) - zero) > 0.04
+
+
+def test_four_contacts_per_axis_remove_a_cubic_error():
+    printer, nozzle, scan, axis, zero = touch_setup()
+    run(printer, "BED_MESH_TOUCH_CORRECT", GRID_SPACING="20")
+    assert len(nozzle.measured) == 19
+    assert min(nozzle.measured) == (30.0, 30.0)  # 10 mm inside the mesh
+    assert max(nozzle.measured) == (130.0, 130.0)
+    mesh = printer.active[-1]
+    for x in axis[1:-1]:
+        for y in axis[1:-1]:
+            assert mesh.calc_z(x, y) == pytest.approx(
+                base.bed(x, y) - zero, abs=0.0005
+            )
+
+
+def test_a_bad_contact_or_a_failed_probe_keeps_the_scan():
+    printer, nozzle, scan, _axis, _zero = touch_setup()
+    nozzle.bias = lambda x, y: 0.3 if x == y == 30.0 else 0.0
+    with pytest.raises(CommandError, match="off the scan"):
+        run(printer, "BED_MESH_TOUCH_CORRECT")
+    assert printer.active[-1] is scan
+    nozzle.fail = True
+    with pytest.raises(CommandError, match="Probe failed"):
+        run(printer, "BED_MESH_TOUCH_CORRECT")
+    assert printer.active[-1] is scan
+    with pytest.raises(CommandError, match="at the nozzle"):
+        run(printer, "BED_MESH_TOUCH_CORRECT", PROBE="scan")
+    printer.active.append(None)
+    with pytest.raises(CommandError, match="no active bed mesh"):
+        run(printer, "BED_MESH_TOUCH_CORRECT")
 
 
 def test_clear_drops_one_or_all_maps():

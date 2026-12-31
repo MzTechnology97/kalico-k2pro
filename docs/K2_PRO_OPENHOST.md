@@ -722,6 +722,17 @@ Line values saved by an older Kalico (`z_compensations`) are imported by Kalico 
 
 Hardware status: tested on the reference K2 Pro on 2026-12-21 (kalico #120): `PRTOUCH_AXIS_TWIST_COMPENSATION AXIS=X` with a cold nozzle, 5 points, 57-59 s per line, lines at Y=50, 150 and 250 within ±0.016 mm; a full `START_PRINT` with the hot twist line and a 40x40 Cartographer mesh printed normally. It runs before every print since.
 
+### Hybrid mesh
+
+One line cannot describe the whole error: on the reference printer the scan-to-nozzle difference along Y has the opposite slope at the left and the right of the bed, and it changes with the build plate.
+
+`BED_MESH_TOUCH_CORRECT [PROBE=<nozzle probe>] [GRID_SPACING=70] [GRID_MAX=4] [<probe_parameter>=<value>]` (`klippy/extras/axis_twist_line.py`) runs after a Cartographer scan. It touches a coarse grid over the active mesh with the nozzle, 3 to `GRID_MAX` points per axis about `GRID_SPACING` mm apart and 10 mm inside the mesh edge, and adds the smoothly interpolated difference to the dense scan. Three more contacts at `zero_reference_position` set the zero of the corrected mesh, at the point where `PRTOUCH_HOME` homes Z. A contact more than 0.15 mm off the others is an error, and any failure keeps the scanned mesh.
+
+The **Hybrid Mesh** switch of `macros/openhost_controls.cfg` makes `START_PRINT` use it in place of the twist line, in mixed mode only (Cartographer mesh, PRTouch as the nozzle probe). `variable_hybrid_mesh` in `_START_PRINT_VARS` is the default until the switch is saved.
+
+Measured on the reference K2 Pro on 2026-12-29, bed at 60 °C, against 70 nozzle contacts over 250x245 mm: 0.013 to 0.014 mm rms (0.045 mm at the worst point) without correction, 0.0138 mm with the X line, 0.008 mm (0.020 mm at the worst point) after `BED_MESH_TOUCH_CORRECT`, in three runs. The 19 contacts take about 45 s.
+
+The scan itself can be short: 40x20 points at `speed: 400` take 22 s instead of 65 s for 40x40 at 200 mm/s, and differ from it by 0.004 mm rms, against 0.003 mm between two identical 40x40 scans.
 
 ## Power-loss recovery on the K2 Pro
 

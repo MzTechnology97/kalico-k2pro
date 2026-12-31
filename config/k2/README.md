@@ -110,11 +110,16 @@ PRTouch homes Z. The official Cartographer3D plugin adds the Cartographer ([K2-O
 
 `START_PRINT` cleans the nozzle before any nozzle contact, in every probe setup (PRTouch as the probe, Cartographer alone, PRTouch homing with a Cartographer mesh):
 
-1. `_NOZZLE_HOT_CLEAN` heats the nozzle over the wastebin to the print temperature minus `variable_hot_clean_offset` (10 °C), retracts `variable_hot_clean_retract` (2 mm) and runs `NOZZLE_CLEAN` while residue is soft;
+1. right after homing, while the bed heats, `_NOZZLE_HOT_CLEAN` heats the nozzle over the wastebin to the print temperature minus `variable_hot_clean_offset` (10 °C), retracts `variable_hot_clean_retract` (2 mm) and runs `NOZZLE_CLEAN` while residue is soft;
 2. the nozzle cools to the probing temperature (140 °C) over the wastebin with the part fan at full speed, then the fan returns to its previous speed. On the way it stops at `variable_final_clean_temp` (175 °C) for one more `NOZZLE_CLEAN`: at 140 °C PETG is still soft and a drop left on the tip smears instead of coming off. `0` skips this stop, and so does a print temperature within 10 °C of it;
-3. a last `NOZZLE_CLEAN` at the probing temperature removes the strings left while cooling.
+3. a last `NOZZLE_CLEAN` at the probing temperature, just before the contacts, removes the strings left while cooling.
 
 `variable_hot_clean: 0` keeps only step 3. The hot clean is skipped when the print temperature is within 30 °C of the probing temperature. Nothing scrubs the nozzle on the plate; `variable_prtouch_scrub` stays 0 on the reference machine.
+
+Two more switches of `openhost_controls.cfg`, both off until they are switched on in Mainsail and kept across restarts:
+
+- **Heat Soak Auto** waits, with the head over the bed, until the chamber temperature stays within 0.5 °C for 5 minutes, at most `variable_heat_soak_auto_max` (30) minutes. The time of the hot clean counts when the bed is already hot. `SOAK_TIME=` from the slicer replaces it;
+- **Hybrid Mesh** corrects the Cartographer scan with a few nozzle contacts in place of the axis twist line, see [Hybrid mesh](../../docs/K2_PRO_OPENHOST.md#hybrid-mesh).
 
 The axis twist calibration at print start measures one line in X over the print area (`AXIS_TWIST_COMPENSATION_LINE`, see [Axis twist compensation](../../docs/K2_PRO_OPENHOST.md#axis-twist-compensation)). It is switched from Mainsail with the **Axis Twist Compensation** switch (`openhost_controls.cfg`: a `virtual_pin:axis_twist_compensation` output pin, needs [klipper-virtual-pins](https://github.com/pedrolamas/klipper-virtual-pins) linked into `klippy/extras`), or from the console with `START_PRINT_ATC ENABLE=1` or `ENABLE=0`; `START_PRINT_ATC` alone shows it. Every change is saved in `save_variables` (`~/printer_data/config/k2_start_print_variables.cfg`) and the switch is restored to its last state one second after each Klipper start. Without `openhost_controls.cfg` the console command still works with the saved value.
 
