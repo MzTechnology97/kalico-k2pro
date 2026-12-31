@@ -63,6 +63,9 @@ class FirstLayerTracking:
         self.every = 1
         self.timer = self.reactor.register_timer(self._update)
         self._reset()
+        self.printer.register_event_handler(
+            "klippy:connect", self._handle_connect
+        )
         self.gcode.register_command(
             "FIRST_LAYER_TRACK",
             self.cmd_FIRST_LAYER_TRACK,
@@ -77,6 +80,19 @@ class FirstLayerTracking:
         self.report_only = False
         self.samples = []
         self.last_seen = 0.0
+
+    def _handle_connect(self):
+        carto = self.printer.lookup_object("cartographer", None)
+        if carto is not None:
+            self.printer.register_event_handler(
+                carto.mcu.host_mcu.get_non_critical_disconnect_event_name(),
+                self._handle_disconnect,
+            )
+
+    def _handle_disconnect(self):
+        # Keep the last Z: after a reconnect the old reference may be wrong
+        if self.state == "tracking":
+            self._finish("scanner disconnected, ")
 
     # Readings
     def _reading(self, sample):
@@ -123,15 +139,21 @@ class FirstLayerTracking:
         offset = self.scan.offset
         self.x_offset, self.y_offset = offset.x, offset.y
         # The session only keeps the stream running: it never takes a sample
-        self.session = self.stream.start_session(lambda sample: False)
+        try:
+            self.session = self.stream.start_session(lambda sample: False)
+        except Exception as error:
+            raise Skip(str(error))
         self.stream.register_callback(self._on_sample)
 
     def _close(self):
         self.sink = None
         if self.session is not None:
             self.stream.unregister_callback(self._on_sample)
-            self.session.__exit__(None, None, None)
-            self.session = None
+            session, self.session = self.session, None
+            try:
+                session.__exit__(None, None, None)
+            except Exception:  # a disconnected scanner cannot be told to stop
+                logging.exception("first_layer_tracking: scanner not stopped")
 
     # Reference
     def _measure_reference(self):
@@ -245,12 +267,12 @@ class FirstLayerTracking:
                 return self.reactor.NEVER
         return eventtime + self.window
 
-    def _finish(self):
+    def _finish(self, reason=""):
         self.state = "done"
         self._close()
         self.gcode.respond_info(
-            "First layer tracking: the bed moved %+.3f mm, Z corrected by"
-            " %+.3f mm" % (self.drift, self.applied)
+            "First layer tracking: %sthe bed moved %+.3f mm, Z corrected by"
+            " %+.3f mm" % (reason, self.drift, self.applied)
         )
 
     cmd_FIRST_LAYER_TRACK_help = (
@@ -268,8 +290,8 @@ class FirstLayerTracking:
             return
         self._reset()
         self.report_only = bool(gcmd.get_int("REPORT_ONLY", 0))
-        self._open()
         try:
+            self._open()
             self.reference = self._measure_reference()
         except Skip as reason:
             self._close()

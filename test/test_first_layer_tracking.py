@@ -23,6 +23,11 @@ class Rig:
         self.rise = self.z_offset = self.now = 0.0
         self.coil = 58.0
         self.sessions = 0
+        self.connected = True
+        self.events = {}
+        self.host_mcu = SimpleNamespace(
+            get_non_critical_disconnect_event_name=lambda: "scanner lost"
+        )
         self.adjusts, self.info, self.callbacks = [], [], []
         mesh = SimpleNamespace(get_mesh_params=lambda: PARAMS, calc_z=bed)
         scan = SimpleNamespace(
@@ -40,9 +45,13 @@ class Rig:
                 getfloat=lambda name, default, **kw: options.get(name, default),
             )
         )
+        self.events["klippy:connect"]()
 
     def get_reactor(self):
         return self
+
+    def register_event_handler(self, event, callback):
+        self.events[event] = callback
 
     def lookup_object(self, name, default=None):
         return self.objects.get(name, default)
@@ -81,11 +90,15 @@ class Rig:
             place = goal
 
     def start_session(self, condition):
+        if not self.connected:
+            raise RuntimeError("Cartographer MCU is disconnected")
         self.sessions += 1
         return self
 
     def __exit__(self, *args):
         self.sessions -= 1
+        if not self.connected:
+            raise RuntimeError("Cartographer MCU is disconnected")
 
     def register_callback(self, callback):
         self.callbacks.append(callback)
@@ -174,6 +187,23 @@ def test_waits_for_the_first_layer_and_reports_only_on_request():
     assert rig.track.drift == pytest.approx(0.02, abs=1e-4)
     rig.run(ACTION="STOP")
     assert rig.sessions == 0
+
+
+def test_a_lost_scanner_keeps_the_last_z_and_the_print_goes_on():
+    rig = Rig()
+    rig.run(ACTION="START")
+    rig.rise = 0.01
+    rig.print_window()
+    rig.connected = False
+    rig.events["scanner lost"]()
+    assert rig.track.state == "done"
+    assert "scanner disconnected" in rig.info[-1]
+    assert rig.track._update(rig.now + 30.0) == rig.NEVER
+    rig.run(ACTION="STOP")  # the end of the print
+    assert rig.z_offset == pytest.approx(0.01)
+    assert rig.sessions == 0 and rig.callbacks == []
+    rig.run(ACTION="START")  # still unplugged: skipped, not an error
+    assert "skipped: Cartographer MCU is disconnected" in rig.info[-1]
 
 
 def test_a_part_too_small_for_the_scanner_still_prints(monkeypatch):
