@@ -108,9 +108,9 @@ class Rig:
 
     def sample(self, x, y, height):
         z = height + bed(x, y)
-        # fixed scanner error along Y, and it reads lower with a warm coil
+        # fixed scanner error along Y, and it reads higher with a warm coil
         seen = bed(x, y + 18.0) + 0.0001 * (y - 100.0) + self.rise
-        seen -= 0.001 * (self.coil - 58.0)
+        seen += 0.001 * (self.coil - 58.0)
         sample = SimpleNamespace(
             position=SimpleNamespace(x=x, y=y, z=z),
             distance=z - seen,

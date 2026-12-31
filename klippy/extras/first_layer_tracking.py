@@ -55,7 +55,7 @@ class FirstLayerTracking:
         self.window = config.getfloat("window", 30.0, minval=5.0)
         self.step = config.getfloat("step", 0.005, above=0.0)
         self.max_adjust = config.getfloat("max_adjust", 0.10, above=0.0)
-        # The scanner reads lower as its coil warms up, in mm/C
+        # A warmer coil sees the bed closer than it is, in mm/C
         self.coil_drift = config.getfloat("coil_drift", 0.0)
         self.scan = self.stream = self.session = None
         self.sink = None
@@ -227,7 +227,7 @@ class FirstLayerTracking:
                 height,
                 error
                 - _bilinear(xs, ys, grid, x, y)
-                + self.coil_drift * (coil - coil_start),
+                - self.coil_drift * (coil - coil_start),
                 coil,
             )
         )
