@@ -131,9 +131,11 @@ class Rig:
             )
         )
 
-    def print_window(self, height=0.2, samples=1000, x=60.0, size=180):
+    def print_window(
+        self, height=0.2, samples=1000, x=60.0, size=180, depth=150
+    ):
         for i in range(samples):
-            self.sample(x + i % size, 60.0 + i % 150, height + self.z_offset)
+            self.sample(x + i % size, 60.0 + i % depth, height + self.z_offset)
         self.now += 30.0
         return self.track._update(self.now)
 
@@ -159,7 +161,7 @@ def test_moving_to_another_part_is_not_a_movement_of_the_bed():
     rig = Rig()
     rig.run(ACTION="START")
     for x in (60.0, 85.0, 110.0, 150.0, 200.0):
-        rig.print_window(x=x, size=20)
+        rig.print_window(x=x, size=20, depth=30)
         assert abs(rig.track.drift) < 0.003
     assert rig.adjusts == []
 
