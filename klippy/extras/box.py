@@ -2806,7 +2806,14 @@ class Box(BoxRfidEstimates, BoxRfidVendors):
             raise gcmd.error("[BOX]: BOX_CUT failed: %s" % exc)
 
     def cmd_nozzle_clean(self, gcmd):
+        # RETURN=1: the probe's nozzle_scrubber_gcode must end where it began.
+        start = None
+        if gcmd.get_int("RETURN", 0, minval=0, maxval=1):
+            start = self.printer.lookup_object("toolhead").get_position()[:3]
         self.nozzle_clean()
+        if start is not None:
+            self.printer.lookup_object("extended_zone_transform").manual_move(
+                start, self.travel_velocity / 60.0)
 
     def cmd_wastebin(self, gcmd):
         self.move_to_wastebin()

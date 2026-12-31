@@ -214,6 +214,24 @@ def test_nozzle_clean_scrapes_each_wiper_row_then_scrubs_the_pad():
             assert y == 332.0
 
 
+def test_nozzle_clean_returns_to_the_start_only_when_asked():
+    position = [150.0, 151.7, 2.156, 7.0]
+    returns = []
+    objects = {
+        "toolhead": types.SimpleNamespace(get_position=lambda: list(position)),
+        "extended_zone_transform": types.SimpleNamespace(
+            manual_move=lambda coord, speed: returns.append((coord, speed)))}
+    box = Box.__new__(Box)
+    box.printer = types.SimpleNamespace(lookup_object=objects.__getitem__)
+    box.travel_velocity = 18000.0
+    box.nozzle_clean = lambda: position.__setitem__(slice(0, 3), [124.0, 329.0, 2.3])
+    for value in (0, 1):
+        position[:3] = [150.0, 151.7, 2.156]
+        box.cmd_nozzle_clean(types.SimpleNamespace(
+            get_int=lambda name, default, **kw: value))
+        assert returns == [([150.0, 151.7, 2.156], 300.0)] * value
+
+
 def test_wiper_scrub_and_pad_park():
     from extras import box as box_module
 
