@@ -18,8 +18,10 @@ DECIMATE = 10  # one reading in ten (about 40/s) is plenty for a slow drift
 MAX_HEIGHT = 0.6  # mm above the mesh: higher is a hop, not the first layer
 LAYER_TOLERANCE = 0.04  # mm around the first layer height, baby steps included
 EDGE = 1.0  # mm
-LINE_SPACING = 60.0  # mm
-BINS = 4  # reference points along each line
+# The scanner error changes over a few cm: with lines 60 mm apart the reading
+# jumped 0.03 mm between two parts of the same first layer.
+LINE_SPACING = 14.0  # mm
+BIN_WIDTH = 12.0  # mm between reference points along a line
 BIN_SAMPLES = 5
 IDLE_STOP = 600.0  # s without first layer readings: a pause fits in
 MAX_WINDOW_STEP = 0.01  # mm: the frame never moves this fast
@@ -50,7 +52,7 @@ class FirstLayerTracking:
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
         self.gcode = self.printer.lookup_object("gcode")
-        self.height = config.getfloat("height", 0.4, above=0.2, below=1.0)
+        self.height = config.getfloat("height", 0.3, above=0.2, below=1.0)
         self.speed = config.getfloat("speed", 150.0, above=0.0)
         self.window = config.getfloat("window", 30.0, minval=5.0)
         self.step = config.getfloat("step", 0.005, above=0.0)
@@ -193,8 +195,9 @@ class FirstLayerTracking:
         self.gcode.run_script_from_command("\n".join(script))
         self.reactor.pause(self.reactor.monotonic() + 0.3)
         self.sink = None
-        width = (x1 - x0) / BINS
-        xs = [x0 + (i + 0.5) * width for i in range(BINS)]
+        bins = math.ceil((x1 - x0) / BIN_WIDTH)
+        width = (x1 - x0) / bins
+        xs = [x0 + (i + 0.5) * width for i in range(bins)]
         grid = []
         for y in ys:
             row = []
@@ -252,7 +255,9 @@ class FirstLayerTracking:
             self.applied,
             statistics.median(s[2] for s in samples),
         )
-        target = min(max(self.drift, -self.max_adjust), self.max_adjust)
+        # Only upwards: a warming frame brings the bed closer, and lower
+        # readings come from a coil that is still heating up
+        target = min(max(self.drift, 0.0), self.max_adjust)
         change = round((target - self.applied) / self.step) * self.step
         change = min(max(change, -MAX_WINDOW_STEP), MAX_WINDOW_STEP)
         if change and not self.report_only:

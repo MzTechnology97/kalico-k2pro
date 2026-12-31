@@ -1,5 +1,6 @@
 """Z follows the bed that the scanner sees during the first layer."""
 
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -108,8 +109,9 @@ class Rig:
 
     def sample(self, x, y, height):
         z = height + bed(x, y)
-        # fixed scanner error along Y, and it reads higher with a warm coil
-        seen = bed(x, y + 18.0) + 0.0001 * (y - 100.0) + self.rise
+        # local scanner error, and it reads higher with a warm coil
+        ripple = 0.015 * math.sin(x / 20.0) * math.cos(y / 25.0)
+        seen = bed(x, y + 18.0) + ripple + self.rise
         seen += 0.001 * (self.coil - 58.0)
         sample = SimpleNamespace(
             position=SimpleNamespace(x=x, y=y, z=z),
@@ -129,9 +131,9 @@ class Rig:
             )
         )
 
-    def print_window(self, height=0.2, samples=1000):
+    def print_window(self, height=0.2, samples=1000, x=60.0, size=180):
         for i in range(samples):
-            self.sample(60.0 + i % 180, 60.0 + i % 150, height + self.z_offset)
+            self.sample(x + i % size, 60.0 + i % 150, height + self.z_offset)
         self.now += 30.0
         return self.track._update(self.now)
 
@@ -151,6 +153,25 @@ def test_follows_the_bed_and_ignores_scanner_and_coil_errors():
         "drift": pytest.approx(0.021, abs=1e-4),
         "applied": pytest.approx(0.020),
     }
+
+
+def test_moving_to_another_part_is_not_a_movement_of_the_bed():
+    rig = Rig()
+    rig.run(ACTION="START")
+    for x in (60.0, 85.0, 110.0, 150.0, 200.0):
+        rig.print_window(x=x, size=20)
+        assert abs(rig.track.drift) < 0.003
+    assert rig.adjusts == []
+
+
+def test_never_lowers_the_nozzle_below_the_start():
+    rig = Rig()
+    rig.run(ACTION="START")
+    for rise in (-0.012, 0.01, -0.02, -0.02):
+        rig.rise = rise
+        rig.print_window()
+        assert rig.z_offset >= -1e-9
+    assert rig.z_offset == pytest.approx(0.0)
 
 
 def test_limits_each_step_and_the_total():
