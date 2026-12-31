@@ -21,6 +21,7 @@ EDGE = 1.0  # mm
 LINE_SPACING = 60.0  # mm
 BINS = 4  # reference points along each line
 BIN_SAMPLES = 5
+IDLE_STOP = 600.0  # s without first layer readings: a pause fits in
 MAX_WINDOW_STEP = 0.01  # mm: the frame never moves this fast
 
 
@@ -211,7 +212,7 @@ class FirstLayerTracking:
         samples, self.samples = self.samples, []
         if len(samples) < 40:
             # Purge, pause or layer change; the second layer never matches
-            if self.layer and eventtime - self.last_seen > 4 * self.window:
+            if self.layer and eventtime - self.last_seen > IDLE_STOP:
                 self._finish()
                 return self.reactor.NEVER
             return eventtime + self.window
