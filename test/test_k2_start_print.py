@@ -257,15 +257,23 @@ def settle_status(variables, switch=1):
     return status
 
 
-def run_settle(parser, temps, target=0.0, max_minutes=30, head_start=()):
+def run_settle(
+    parser, temps, target=0.0, max_minutes=30, head_start=(), heated=45 * 60
+):
     """Run the START_PRINT loop on one chamber temperature per minute.
 
     head_start: minutes of the WAIT=0 samples taken during the hot clean.
+    heated: seconds of bed heat in the frame when the print starts.
     """
     template = ENV.from_string(
         parser.get("gcode_macro _HEAT_SOAK_AUTO", "gcode")
     )
-    state = {"samples": (), "done": 0}
+    state = {
+        "samples": (),
+        "done": 0,
+        "heated": heated,
+        "heated_at": 1000,
+    }
     minutes = 0
     loop = [None] * (2 * max_minutes + 1)
     for early in [*head_start, *loop]:
@@ -279,6 +287,7 @@ def run_settle(parser, temps, target=0.0, max_minutes=30, head_start=()):
         text = template.render(
             printer={
                 "heater_generic chamber_heater": chamber,
+                "gcode_macro _START_PRINT_VARS": {"heat_soak_auto_cold": 45},
                 "heater_bed": {"temperature": 60.0, "target": 60.0},
                 "toolhead": {"estimated_print_time": 1000.0 + minutes * 60},
             },
@@ -337,6 +346,60 @@ def test_settle_waits_for_a_steady_chamber(config, temps, target, minutes):
     assert run_settle(parser, temps, target) == minutes
 
 
+@pytest.mark.parametrize(
+    "heated, max_minutes, minutes",
+    [
+        (0, 60, 45),  # cold frame: the steady air is not enough
+        (30 * 60, 60, 15),  # preheated by hand, or a print that just ended
+        (45 * 60, 60, 5),  # warm frame: only the chamber counts
+        (0, 30, 30),  # the limit always wins
+    ],
+)
+def test_settle_warms_up_a_cold_frame(config, heated, max_minutes, minutes):
+    parser, _variables = config
+    assert (
+        run_settle(parser, SETTLED, max_minutes=max_minutes, heated=heated)
+        == minutes
+    )
+
+
+@pytest.mark.parametrize(
+    "heated, heated_at, target, temperature, expected",
+    [
+        (600, 940, 60.0, 60.0, 660),
+        (2690, 940, 60.0, 60.0, 2700),  # never more than the cold soak
+        (600, 940, 0.0, 60.0, 540),  # heater off: the frame cools
+        (30, 940, 0.0, 25.0, 0),
+        (0, 0, 0.0, 70.0, 2700),  # Klipper restarted with a hot bed
+        (0, 0, 0.0, 25.0, 0),
+    ],
+)
+def test_clock_follows_the_bed_heater(
+    config, heated, heated_at, target, temperature, expected
+):
+    parser, variables = config
+    text = ENV.from_string(
+        parser.get("delayed_gcode _HEAT_SOAK_CLOCK", "gcode")
+    ).render(
+        printer={
+            "gcode_macro _START_PRINT_VARS": variables,
+            "gcode_macro _HEAT_SOAK_AUTO": {
+                "heated": heated,
+                "heated_at": heated_at,
+            },
+            "toolhead": {"estimated_print_time": 1000.4},
+            "heater_bed": {"target": target, "temperature": temperature},
+        }
+    )
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    prefix = "SET_GCODE_VARIABLE MACRO=_HEAT_SOAK_AUTO VARIABLE="
+    assert lines == [
+        prefix + "heated VALUE=%d" % expected,
+        prefix + "heated_at VALUE=1000",
+        "UPDATE_DELAYED_GCODE ID=_HEAT_SOAK_CLOCK DURATION=60",
+    ]
+
+
 def test_settle_counts_the_time_of_the_hot_clean(config):
     parser, _variables = config
     assert run_settle(parser, SETTLED, head_start=(0, 1, 2)) == 5
@@ -382,7 +445,7 @@ def test_settle_runs_before_probing(config, switch, default, params, runs):
         **params,
     )
     steps = [i for i, s in enumerate(lines) if s.startswith("_HEAT_SOAK_AUTO")]
-    assert len(steps) == (61 if runs else 0)
+    assert len(steps) == (121 if runs else 0)
     if runs:
         assert lines.index("G1 Z5 F600") < steps[0]
         assert (
